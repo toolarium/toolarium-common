@@ -5,9 +5,13 @@
  */
 package com.github.toolarium.common.util;
 
+import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * String util class
@@ -740,6 +744,148 @@ public final class StringUtil {
         return result.toString();
     }
     
+
+    /**
+     * Calculate the Levenshtein distance between two strings, case-sensitive: the minimal number of single character
+     * insertions, deletions and substitutions to change one string into the other. A character is a Unicode code point.
+     * A <code>null</code> string is treated as empty string.
+     *
+     * @param str1 the first string
+     * @param str2 the second string
+     * @return the Levenshtein distance
+     */
+    public int levenshteinDistance(String str1, String str2) {
+        return levenshteinDistance(str1, str2, false);
+    }
+
+
+    /**
+     * Calculate the Levenshtein distance between two strings: the minimal number of single character insertions,
+     * deletions and substitutions to change one string into the other. A character is a Unicode code point.
+     * A <code>null</code> string is treated as empty string.
+     *
+     * @param str1 the first string
+     * @param str2 the second string
+     * @param ignoreCase true to ignore the case, the same way as {@link String#CASE_INSENSITIVE_ORDER}
+     * @return the Levenshtein distance
+     */
+    public int levenshteinDistance(String str1, String str2, boolean ignoreCase) {
+        final int[] source = toCodePoints(str1);
+        final int[] target = toCodePoints(str2);
+        if (source.length == 0) {
+            return target.length;
+        }
+
+        if (target.length == 0) {
+            return source.length;
+        }
+
+        // only two rows of the matrix are needed: the previous and the current one
+        int[] previous = new int[target.length + 1];
+        int[] current = new int[target.length + 1];
+        for (int j = 0; j <= target.length; j++) {
+            previous[j] = j;
+        }
+
+        for (int i = 1; i <= source.length; i++) {
+            current[0] = i;
+            for (int j = 1; j <= target.length; j++) {
+                int cost = 1;
+                if (equalsCodePoint(source[i - 1], target[j - 1], ignoreCase)) {
+                    cost = 0;
+                }
+
+                current[j] = Math.min(Math.min(previous[j] + 1, current[j - 1] + 1), previous[j - 1] + cost);
+            }
+
+            final int[] swap = previous;
+            previous = current;
+            current = swap;
+        }
+
+        return previous[target.length];
+    }
+
+
+    /**
+     * Find the candidates which are similar to the given input, e.g. for a "did you mean" message. A candidate is similar
+     * if its {@link #levenshteinDistance(String, String, boolean) Levenshtein distance} to the input is at most the given
+     * maximum distance. The result is sorted by distance; candidates with the same distance keep their original order.
+     * <code>null</code> candidates are ignored.
+     *
+     * @param input the input
+     * @param candidates the candidates
+     * @param maxDistance the maximum distance
+     * @param ignoreCase true to ignore the case
+     * @return the similar candidates, an empty list if the input or the candidates are <code>null</code>
+     */
+    public List<String> findSimilar(String input, Collection<String> candidates, int maxDistance, boolean ignoreCase) {
+        final List<String> result = new ArrayList<>();
+        if (input == null || candidates == null) {
+            return result;
+        }
+
+        final List<Map.Entry<String, Integer>> matches = new ArrayList<>();
+        for (String candidate : candidates) {
+            if (candidate != null) {
+                final int distance = levenshteinDistance(input, candidate, ignoreCase);
+                if (distance <= maxDistance) {
+                    matches.add(new AbstractMap.SimpleImmutableEntry<>(candidate, distance));
+                }
+            }
+        }
+
+        // the sort is stable: candidates with the same distance keep their original order
+        matches.sort(Comparator.comparingInt(Map.Entry::getValue));
+        for (Map.Entry<String, Integer> match : matches) {
+            result.add(match.getKey());
+        }
+
+        return result;
+    }
+
+
+    /**
+     * Convert a string into its code points, <code>null</code> is converted to an empty array.
+     *
+     * @param input the input
+     * @return the code points
+     */
+    private int[] toCodePoints(String input) {
+        if (input == null) {
+            return new int[0];
+        }
+
+        return input.codePoints().toArray();
+    }
+
+
+    /**
+     * Compare two code points.
+     *
+     * @param codePoint1 the first code point
+     * @param codePoint2 the second code point
+     * @param ignoreCase true to ignore the case, the same way as {@link String#CASE_INSENSITIVE_ORDER}
+     * @return true if they are equal
+     */
+    private boolean equalsCodePoint(int codePoint1, int codePoint2, boolean ignoreCase) {
+        if (codePoint1 == codePoint2) {
+            return true;
+        }
+
+        if (!ignoreCase) {
+            return false;
+        }
+
+        final int upper1 = Character.toUpperCase(codePoint1);
+        final int upper2 = Character.toUpperCase(codePoint2);
+        if (upper1 == upper2) {
+            return true;
+        }
+
+        return Character.toLowerCase(upper1) == Character.toLowerCase(upper2);
+    }
+
 
     /**
      * Append string to the buffer

@@ -23,6 +23,9 @@ import org.junit.jupiter.api.Test;
 public class StringUtilTest {
     private static final String EMPTY_ARRAY_STRING = "[]";
     private static final String SLASH = "/";
+    private static final String TIMEOUT = "timeout";
+    private static final String GRINNING_FACE = new String(Character.toChars(0x1F600));
+    private static final String BEAMING_FACE = new String(Character.toChars(0x1F601));
     private static final String NUMBERS = "12345678901234567890";
     private static final String A_SIMPLE_EXAMPLE = "a simple example";
     private static final String A_SIMPLE_EXAMPLE_CAMEL_CASE = "aSimpleExample";
@@ -542,5 +545,74 @@ public class StringUtilTest {
         assertThrows(IllegalArgumentException.class, () -> StringUtil.getInstance().newStringBuilder('a', Integer.MAX_VALUE));
         assertThrows(IllegalArgumentException.class, () -> StringUtil.getInstance().newString('a', Integer.MAX_VALUE));
         assertEquals("aaa", StringUtil.getInstance().newStringBuilder('a', 3).toString());
+    }
+
+
+    /**
+     * Test the Levenshtein distance.
+     */
+    @Test
+    public void testLevenshteinDistance() {
+        assertEquals(2, StringUtil.getInstance().levenshteinDistance("Meier", "Mayer"));
+        assertEquals(1, StringUtil.getInstance().levenshteinDistance("Meier", "Meyer"));
+        assertEquals(3, StringUtil.getInstance().levenshteinDistance("kitten", "sitting"));
+        assertEquals(3, StringUtil.getInstance().levenshteinDistance("sitting", "kitten"));
+        assertEquals(0, StringUtil.getInstance().levenshteinDistance("same", "same"));
+        assertEquals(4, StringUtil.getInstance().levenshteinDistance("abcd", "wxyz"));
+    }
+
+
+    /**
+     * Test the Levenshtein distance with null and empty strings: null is treated as empty string.
+     */
+    @Test
+    public void testLevenshteinDistanceNullAndEmpty() {
+        assertEquals(0, StringUtil.getInstance().levenshteinDistance(null, null));
+        assertEquals(0, StringUtil.getInstance().levenshteinDistance(null, ""));
+        assertEquals(3, StringUtil.getInstance().levenshteinDistance(null, "abc"));
+        assertEquals(3, StringUtil.getInstance().levenshteinDistance("abc", null));
+        assertEquals(3, StringUtil.getInstance().levenshteinDistance("", "abc"));
+        assertEquals(3, StringUtil.getInstance().levenshteinDistance("abc", ""));
+    }
+
+
+    /**
+     * Test the Levenshtein distance with ignore case.
+     */
+    @Test
+    public void testLevenshteinDistanceIgnoreCase() {
+        assertEquals(1, StringUtil.getInstance().levenshteinDistance("Meier", "meier"));
+        assertEquals(1, StringUtil.getInstance().levenshteinDistance("Meier", "meier", false));
+        assertEquals(0, StringUtil.getInstance().levenshteinDistance("Meier", "meier", true));
+        assertEquals(1, StringUtil.getInstance().levenshteinDistance("MEIER", "meyer", true));
+        assertEquals(0, StringUtil.getInstance().levenshteinDistance("Zürich", "ZÜRICH", true));
+    }
+
+
+    /**
+     * Test the Levenshtein distance counts Unicode code points and not UTF-16 chars.
+     */
+    @Test
+    public void testLevenshteinDistanceCodePoints() {
+        assertEquals(1, StringUtil.getInstance().levenshteinDistance("z" + GRINNING_FACE, "z" + BEAMING_FACE));
+        assertEquals(1, StringUtil.getInstance().levenshteinDistance("z", "z" + GRINNING_FACE));
+        assertEquals(2, StringUtil.getInstance().levenshteinDistance("", GRINNING_FACE + BEAMING_FACE));
+    }
+
+
+    /**
+     * Test find similar.
+     */
+    @Test
+    public void testFindSimilar() {
+        List<String> candidates = Arrays.asList(TIMEOUT, "timeOut", "retries", "time", null, "timeouts", "host");
+        assertEquals(Arrays.asList(TIMEOUT, "timeOut", "time", "timeouts"), StringUtil.getInstance().findSimilar("timeot", candidates, 2, false));
+        assertEquals(Arrays.asList(TIMEOUT, "timeOut", "time", "timeouts"), StringUtil.getInstance().findSimilar("timeot", candidates, 2, true));
+        assertEquals(Arrays.asList(TIMEOUT), StringUtil.getInstance().findSimilar("timeot", candidates, 1, false));
+        assertEquals(Arrays.asList(TIMEOUT, "timeOut"), StringUtil.getInstance().findSimilar("timeot", candidates, 1, true));
+        assertEquals(Arrays.asList(), StringUtil.getInstance().findSimilar("xyz", candidates, 1, true));
+        assertEquals(Arrays.asList(), StringUtil.getInstance().findSimilar(TIMEOUT, candidates, -1, true));
+        assertEquals(Arrays.asList(), StringUtil.getInstance().findSimilar(null, candidates, 2, true));
+        assertEquals(Arrays.asList(), StringUtil.getInstance().findSimilar("timeot", null, 2, true));
     }
 }

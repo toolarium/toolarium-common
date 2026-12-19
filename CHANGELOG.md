@@ -5,7 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [ 1.2.2 ] - 2026-10-27
+## [ 1.2.2 ] - 2026-12-19
+### Added
+- `Base58Util`: base58 encoding and decoding (bitcoin alphabet), also with version and checksum (`encodeChecked` / `decodeChecked`); strings are UTF-8.
+- `AlphanumericComparator`: sorts strings with numbers in natural order, e.g. `file2` before `file10` and `v1.9` before `v1.10`; case-sensitive by default, `AlphanumericComparator.CASE_INSENSITIVE` ignores the case.
+- `StringUtil`: `levenshteinDistance` (optionally ignoring the case) and `findSimilar` to find similar values, e.g. for a "did you mean" message.
+- `BitUtil`: check, set and clear single bits of a `long`, bit masks, bit length and binary strings with leading zeros.
+- `ByteRate` / `ByteRateUnit`: byte rates with bit units (`kbps`, `Mbps`, `Gbps`, factor 1000) and byte units (`KiB/s`, `MiB/s`, `GiB/s`, factor 1024), e.g. from a measured transfer.
+- `ValidityRange`: validity range with `validFrom <= x < validTill`, compatible to the toolarium-temporality-handler; a valid till after the maximum (default `9999-12-31T12:00:00Z`, configurable) is capped.
+- `ChristianHolidays` / `ChristianHoliday`: Easter Sunday and 17 Christian holidays of a year.
+- `RemainingTimeCalculator`: estimates the end time and the remaining time of a task from its progress in percent.
+- `UuidUtil`: time-ordered message ids as UUID version 7 (RFC 9562).
 
 ## [ 1.2.1 ] - 2026-10-27
 ### Added

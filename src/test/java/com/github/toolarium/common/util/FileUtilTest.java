@@ -269,16 +269,16 @@ public class FileUtilTest {
         for (Path file : files) {
             LOG.debug("Search file => " + file);
         }
-        assertEquals(49, files.size());
+        assertEquals(57, files.size());
 
         files = FileUtil.getInstance().searchFiles(new File("./src/").toPath(), "", TEST);
-        assertEquals(49, files.size());
+        assertEquals(57, files.size());
 
         files = FileUtil.getInstance().searchFiles(new File("./src/").toPath(), "java", TEST);
         for (Path file : files) {
             LOG.debug("Search file => " + file);
         }
-        assertEquals(49, files.size());
+        assertEquals(57, files.size());
     }
 
 
