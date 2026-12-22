@@ -1,5 +1,5 @@
 [![License: MPL 2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](https://opensource.org/licenses/MPL-2.0)
-[![Maven Central](https://img.shields.io/maven-central/v/com.github.toolarium/toolarium-common/1.2.1)](https://search.maven.org/artifact/com.github.toolarium/toolarium-common/1.2.1/jar)
+[![Maven Central](https://img.shields.io/maven-central/v/com.github.toolarium/toolarium-common/1.2.3)](https://search.maven.org/artifact/com.github.toolarium/toolarium-common/1.2.3/jar)
 [![javadoc](https://javadoc.io/badge2/com.github.toolarium/toolarium-common/javadoc.svg)](https://javadoc.io/doc/com.github.toolarium/toolarium-common)
 
 # toolarium-common
@@ -23,7 +23,7 @@ We use [SemVer](http://semver.org/) for versioning. For the versions available, 
 
 ```groovy
 dependencies {
-    implementation "com.github.toolarium:toolarium-common:1.2.1"
+    implementation "com.github.toolarium:toolarium-common:1.2.3"
 }
 ```
 
@@ -33,7 +33,7 @@ dependencies {
 <dependency>
     <groupId>com.github.toolarium</groupId>
     <artifactId>toolarium-common</artifactId>
-    <version>1.2.1</version>
+    <version>1.2.3</version>
 </dependency>
 ```
 
