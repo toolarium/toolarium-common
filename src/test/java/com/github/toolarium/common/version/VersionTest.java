@@ -32,6 +32,7 @@ public class VersionTest extends AbstractVersionTest {
     private static final String V2 = "2";
     private static final String V1_2_3 = "1.2.3";
     private static final String V1_2_3_SNAPSHOT = "1.2.3-SNAPSHOT";
+    private static final String V1_2_3_RC1 = "1.2.3-rc1";
     private static final String QUARKUS_VERSION_3_2_2_FINAL = "3.2.2.Final";
 
 
@@ -146,7 +147,7 @@ public class VersionTest extends AbstractVersionTest {
         assertTrue(new Version(V1_2_3).isStable());
         assertFalse(new Version("1.2.3-BETA.11+sHa.0nSFGKjkjsdf").isStable());
         assertFalse(new Version("1.2.3-alpha").isStable());
-        assertFalse(new Version("1.2.3-rc1").isStable());
+        assertFalse(new Version(V1_2_3_RC1).isStable());
         assertFalse(new Version("1.2.3-my-Rc1").isStable());
         assertFalse(new Version(V1_2_3_SNAPSHOT).isStable());
         assertFalse(new Version("1.2.3-snapshot").isStable());
@@ -542,17 +543,17 @@ public class VersionTest extends AbstractVersionTest {
     @Test
     public void testSuffixOrdering() {
         assertTrue(new Version(V1_2_3_SNAPSHOT).isLowerThan(V1_2_3));
-        assertTrue(new Version("1.2.3-rc1").isLowerThan(V1_2_3));
+        assertTrue(new Version(V1_2_3_RC1).isLowerThan(V1_2_3));
         assertTrue(new Version("1.2.3-M1").isLowerThan(V1_2_3));
         assertTrue(new Version("1.2.3.Final").isGreaterThan(V1_2_3));
         assertTrue(new Version("1.2.3-rc10").isGreaterThan("1.2.3-rc9"));
         assertTrue(new Version(V1_2_3_SNAPSHOT).isGreaterThan("1.2.2"));
-        assertTrue(new Version("1.2.3-rc1").isLowerThan("1.2.3.Final"));
+        assertTrue(new Version(V1_2_3_RC1).isLowerThan("1.2.3.Final"));
         assertEquals(1, compareVersion(V1_2_3, "1.2.3-beta"));
         assertEquals(-1, compareVersion("1.2.3-beta", V1_2_3));
         assertEquals(-1, compareVersion("1.2.3-rc9", "1.2.3-rc10"));
         assertEquals(1, compareVersion("1.2.3-rc010", "1.2.3-rc9"));
-        assertFalse(new Version("1.2.3-rc01").equals(new Version("1.2.3-rc1")));
+        assertFalse(new Version("1.2.3-rc01").equals(new Version(V1_2_3_RC1)));
 
         List<Version> list = new ArrayList<Version>();
         for (String v : new String[] {"1.2.3.Final", V1_2_3, "1.2.3-rc10", V1_2_3_SNAPSHOT, "1.2.3-rc9", "1.2.2", "1.2.4-alpha"}) {
@@ -561,7 +562,7 @@ public class VersionTest extends AbstractVersionTest {
         Collections.sort(list);
         assertEquals("[1.2.2, 1.2.3-SNAPSHOT, 1.2.3-rc9, 1.2.3-rc10, 1.2.3, 1.2.3.Final, 1.2.4-alpha]", list.toString());
 
-        String[] versions = {V1_2_3, "1.2.3-rc1", "1.2.3-rc01", "1.2.3-RC1", V1_2_3_SNAPSHOT, "1.2.3a", "1.2.3.Final", "1.2.3-beta2", "1.2.3-b2"};
+        String[] versions = {V1_2_3, V1_2_3_RC1, "1.2.3-rc01", "1.2.3-RC1", V1_2_3_SNAPSHOT, "1.2.3a", "1.2.3.Final", "1.2.3-beta2", "1.2.3-b2"};
         for (String v1 : versions) {
             for (String v2 : versions) {
                 Version a = new Version(v1);
@@ -614,5 +615,58 @@ public class VersionTest extends AbstractVersionTest {
             assertFalse(new Version("1.0.0-rc" + V1.repeat(40_000)).isStable());
             assertEquals(3, new Version("1.2.3" + ".".repeat(200_000) + "x").getPatchNumber());
         });
+    }
+
+
+    /**
+     * The order does not depend on the state of the versions: the same for new, already compared and deserialized versions
+     *
+     * @throws IOException in case of an I/O error
+     * @throws ClassNotFoundException if the class could not be found
+     */
+    @Test
+    public void testOrderOfComparedAndDeserializedVersions() throws IOException, ClassNotFoundException {
+        final String[] ordered = {"1-rc1.2.3", "1.2-beta.3", "1.2-rc2.3", "1.2", "1.2.3-SNAPSHOT", "1.2.3-rc9", "1.2.3-rc10", V1_2_3, "1.2.3.Final", "1.2a.3"};
+        final List<Version> compared = new ArrayList<Version>();
+        for (String version : ordered) {
+            compared.add(new Version(version));
+        }
+
+        for (int run = 0; run < 2; run++) {
+            for (int i = 0; i < ordered.length; i++) {
+                for (int j = 0; j < ordered.length; j++) {
+                    final int expected = Integer.compare(i, j);
+                    final String message = ordered[i] + " <> " + ordered[j];
+                    final Version deserialized = (Version) SemanticVersionTest.roundTrip(compared.get(i));
+                    assertEquals(expected, new Version(ordered[i]).compareTo(new Version(ordered[j])), message);
+                    assertEquals(expected, compared.get(i).compareTo(compared.get(j)), message);
+                    assertEquals(expected, deserialized.compareTo(compared.get(j)), message);
+                    assertEquals(i == j, deserialized.equals(compared.get(j)), message);
+                }
+            }
+        }
+    }
+
+
+    /**
+     * A subclass with an own comparison of the suffixes is respected
+     */
+    @Test
+    public void testSubclassWithOwnSuffixComparison() {
+        final Version version = new Version(V1_2_3_RC1) {
+            private static final long serialVersionUID = 1L;
+
+
+            /**
+             * @see com.github.toolarium.common.version.Version#compareValues(java.lang.String, java.lang.String)
+             */
+            @Override
+            protected int compareValues(String v1, String v2) {
+                return 0;
+            }
+        };
+
+        assertEquals(0, version.compareTo(new Version(V1_2_3)));
+        assertEquals(1, new Version(V1_2_3).compareTo(version));
     }
 }

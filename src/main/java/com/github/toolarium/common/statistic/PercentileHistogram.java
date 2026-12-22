@@ -35,7 +35,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * reported with the precision of the last bucket, except the maximum (P100) which is always reported exactly.</p>
  *
  * <p>The individual methods are protected by a {@link ReadWriteLock}: concurrent reads run in
- * parallel; writes ({@link #add} and {@link #clear}) are exclusive. Atomicity across multiple calls
+ * parallel; writes ({@link #add}, {@link #merge} and {@link #clear}) are exclusive. Atomicity across multiple calls
  * must still be synchronized externally.</p>
  *
  * @author patrick
@@ -154,6 +154,90 @@ public class PercentileHistogram implements Cloneable, Serializable {
             if (value > max) {
                 max = value;
             }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+
+    /**
+     * Adds all values of another histogram with the same range to this histogram. The result is the same as if all
+     * values had been recorded in this histogram. The other histogram is not changed; merging a histogram into itself
+     * doubles the count of each value.
+     *
+     * <p>Values which are recorded in the other histogram while the merge is running may not be included. The merge of a
+     * histogram into itself is atomic.</p>
+     *
+     * @param other the histogram to add, must not be null and must have the same number of ranges
+     * @throws IllegalArgumentException if the other histogram is null or has a different number of ranges, this histogram
+     *         is not changed
+     * @throws ArithmeticException if the number of values exceeds the long range, this histogram is not changed
+     */
+    public void merge(PercentileHistogram other) {
+        if (other == null) {
+            throw new IllegalArgumentException("The histogram to merge must not be null.");
+        }
+
+        if (rangeCount != other.rangeCount) {
+            throw new IllegalArgumentException("Can not merge a histogram with a different number of ranges: " + other.rangeCount + " instead of " + rangeCount);
+        }
+
+        if (this == other) {
+            doubleCounts();
+            return;
+        }
+
+        // copy first and lock afterwards: both locks are never held together, which avoids a deadlock between
+        // a.merge(b) and b.merge(a)
+        PercentileHistogram snapshot = other.clone();
+
+        lock.writeLock().lock();
+        try {
+            // no bucket count is higher than the total count, so it is enough to check the total count
+            final long mergedCount = Math.addExact(totalCount, snapshot.totalCount);
+            for (int range = 0; range < rangeCount; range++) {
+                long[] source = snapshot.counts[range];
+                if (source == null) {
+                    continue;
+                }
+
+                if (counts[range] == null) {
+                    // the snapshot is a deep copy, its bucket can be taken over
+                    counts[range] = source;
+                } else {
+                    for (int sub = 0; sub < source.length; sub++) {
+                        counts[range][sub] += source[sub];
+                    }
+                }
+            }
+
+            // an empty snapshot has min = Long.MAX_VALUE and max = Long.MIN_VALUE and does not change the result
+            totalCount = mergedCount;
+            min = Math.min(min, snapshot.min);
+            max = Math.max(max, snapshot.max);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+
+    /**
+     * Doubles the count of each value under one write lock.
+     *
+     * @throws ArithmeticException if the number of values exceeds the long range, this histogram is not changed
+     */
+    private void doubleCounts() {
+        lock.writeLock().lock();
+        try {
+            final long doubledCount = Math.addExact(totalCount, totalCount);
+            for (long[] bucket : counts) {
+                if (bucket != null) {
+                    for (int sub = 0; sub < bucket.length; sub++) {
+                        bucket[sub] += bucket[sub];
+                    }
+                }
+            }
+            totalCount = doubledCount;
         } finally {
             lock.writeLock().unlock();
         }
@@ -374,12 +458,7 @@ public class PercentileHistogram implements Cloneable, Serializable {
         try {
             PercentileHistogram inst = (PercentileHistogram) super.clone();
             inst.lock = new ReentrantReadWriteLock();
-            inst.counts = new long[rangeCount][];
-            for (int i = 0; i < rangeCount; i++) {
-                if (counts[i] != null) {
-                    inst.counts[i] = Arrays.copyOf(counts[i], counts[i].length);
-                }
-            }
+            inst.counts = copyCounts();
             return inst;
         } catch (CloneNotSupportedException e) {
             // can not happen, the class implements Cloneable
@@ -387,6 +466,22 @@ public class PercentileHistogram implements Cloneable, Serializable {
         } finally {
             lock.readLock().unlock();
         }
+    }
+
+
+    /**
+     * Creates a deep copy of the counts. The caller must hold at least the read lock.
+     *
+     * @return the copy
+     */
+    private long[][] copyCounts() {
+        long[][] result = new long[rangeCount][];
+        for (int i = 0; i < rangeCount; i++) {
+            if (counts[i] != null) {
+                result[i] = Arrays.copyOf(counts[i], counts[i].length);
+            }
+        }
+        return result;
     }
 
 
@@ -417,18 +512,25 @@ public class PercentileHistogram implements Cloneable, Serializable {
 
 
     /**
-     * Writes the state under the read lock, so that a consistent snapshot is serialized.
+     * Writes a consistent snapshot of the state. It is copied under the read lock and written without the lock, so
+     * that a slow output stream does not block other threads. The serialized form is the default serialized form.
      *
      * @param out the object output stream
      * @throws IOException if an I/O error occurs
      */
     private void writeObject(ObjectOutputStream out) throws IOException {
+        final ObjectOutputStream.PutField fields = out.putFields();
         lock.readLock().lock();
         try {
-            out.defaultWriteObject();
+            fields.put("rangeCount", rangeCount);
+            fields.put("counts", copyCounts());
+            fields.put("totalCount", totalCount);
+            fields.put("min", min);
+            fields.put("max", max);
         } finally {
             lock.readLock().unlock();
         }
+        out.writeFields();
     }
 
 
@@ -482,7 +584,9 @@ public class PercentileHistogram implements Cloneable, Serializable {
                 try {
                     sum = Math.addExact(sum, count);
                 } catch (ArithmeticException e) {
-                    throw new InvalidObjectException("Bucket counts overflow.", e);
+                    InvalidObjectException ex = new InvalidObjectException("Bucket counts overflow.");
+                    ex.initCause(e);
+                    throw ex;
                 }
             }
         }

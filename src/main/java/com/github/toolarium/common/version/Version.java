@@ -8,6 +8,7 @@ package com.github.toolarium.common.version;
 
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -29,7 +30,8 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
     private static final String NO_PATCH_VERSION = "no patch version";
     private static final Pattern QUALIFIER_SPLIT_PATTERN = Pattern.compile("[^a-z0-9]+");
     private static final String NEGATIVE_NUMBER = "negative number";
-    private static final List<String> UNSTABLE_QUALIFIERS = List.of("snapshot", "alpha", "beta", "rc", "ea", "preview", "milestone");
+    private static final List<String> UNSTABLE_QUALIFIERS = Collections.unmodifiableList(
+            Arrays.asList("snapshot", "alpha", "beta", "rc", "ea", "preview", "milestone"));
     /** The short milestone qualifier, it is only unstable if it is followed by a number, e.g. M1 */
     private static final String MILESTONE_SHORT_QUALIFIER = "m";
 
@@ -761,9 +763,14 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
      */
     public static class VersionNumberElement implements Serializable {
         private static final long serialVersionUID = -1795622150213727036L;
+        private static final int RANK_OFFSET = 2;
         private final int number;
         private final String suffix;
         private final String suffixSeparator;
+        /**
+         * The cached rank of the suffix plus {@link #RANK_OFFSET}, 0 if it is not computed yet (also after a deserialization)
+         */
+        private transient int cachedSuffixRank;
 
 
         /**
@@ -809,7 +816,24 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
         public String getSuffix() {
             return suffix;
         }
-        
+
+
+        /**
+         * Get the rank of the suffix, it is computed on the first call. No synchronization is needed: concurrent calls
+         * compute the same value and an int is written atomically.
+         *
+         * @return the rank
+         */
+        private int getSuffixRank() {
+            int rank = cachedSuffixRank;
+            if (rank == 0) {
+                rank = suffixRank(suffix) + RANK_OFFSET;
+                cachedSuffixRank = rank;
+            }
+
+            return rank - RANK_OFFSET;
+        }
+
 
         /**
          * Get version with incremented version
@@ -994,7 +1018,7 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
 
         int result = compareValues(v.getMajorNumber(), getMajorNumber());
         if (result == 0) {
-            result = compareValues(v.getMajorSuffix(), getMajorSuffix());
+            result = compareSuffix(v.getMajor(), v.getMajorSuffix(), getMajor(), getMajorSuffix());
 
             if (result == 0) {
                 result = compareMinorVersion(v);
@@ -1020,7 +1044,7 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
         
         int result = compareValues(v.getMinorNumber(), getMinorNumber());
         if (result == 0) {
-            result = compareValues(v.getMinorSuffix(), getMinorSuffix());
+            result = compareSuffix(v.getMinor(), v.getMinorSuffix(), getMinor(), getMinorSuffix());
 
             if (result == 0) {
                 result = comparePatchVersion(v);
@@ -1046,7 +1070,7 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
 
         int result = compareValues(v.getPatchNumber(), getPatchNumber());
         if ((v.getPatchNumber() == -1 && getPatchNumber() == -1) || (result == 0)) {
-            return compareValues(v.getPatchSuffix(), getPatchSuffix());
+            return compareSuffix(v.getPatch(), v.getPatchSuffix(), getPatch(), getPatchSuffix());
         }
 
         return result;
@@ -1091,6 +1115,40 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
      * @return 0&lt; if the object is less; 0 if the objects are equal; &gt;0 if the object is bigger
      */
     protected int compareValues(String v1, String v2) {
+        return compareSuffix(v1, suffixRank(v1), v2, suffixRank(v2));
+    }
+
+
+    /**
+     * Compares the suffixes of two version number elements like {@link #compareValues(String, String)}, but with the
+     * cached rank of the elements.
+     *
+     * @param e1 the version number element of the first suffix or null
+     * @param v1 the first suffix
+     * @param e2 the version number element of the second suffix or null
+     * @param v2 the second suffix
+     * @return 0&lt; if the object is less; 0 if the objects are equal; &gt;0 if the object is bigger
+     */
+    private int compareSuffix(VersionNumberElement e1, String v1, VersionNumberElement e2, String v2) {
+        if (getClass() != Version.class) {
+            // a subclass may have its own comparison
+            return compareValues(v1, v2);
+        }
+
+        return compareSuffix(v1, suffixRank(e1, v1), v2, suffixRank(e2, v2));
+    }
+
+
+    /**
+     * Compares two suffix values with known ranks, see {@link #compareValues(String, String)}.
+     *
+     * @param v1 the first suffix
+     * @param rank1 the rank of the first suffix
+     * @param v2 the second suffix
+     * @param rank2 the rank of the second suffix
+     * @return 0&lt; if the object is less; 0 if the objects are equal; &gt;0 if the object is bigger
+     */
+    private static int compareSuffix(String v1, int rank1, String v2, int rank2) {
         final boolean v1Absent = v1 == null || v1.isEmpty();
         final boolean v2Absent = v2 == null || v2.isEmpty();
         if (v1Absent && v2Absent) {
@@ -1103,7 +1161,7 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
             return 0;
         }
 
-        int result = Integer.compare(suffixRank(v2), suffixRank(v1));
+        int result = Integer.compare(rank2, rank1);
         if (result != 0) {
             return result;
         }
@@ -1134,6 +1192,22 @@ public class Version extends AbstractVersion<Version> implements Comparable<Vers
         }
 
         return -1;
+    }
+
+
+    /**
+     * Get the rank of a suffix, the cached rank of the version number element is used if it belongs to the suffix.
+     *
+     * @param element the version number element or null
+     * @param suffix the suffix or null
+     * @return the rank
+     */
+    private static int suffixRank(VersionNumberElement element, String suffix) {
+        if (element == null || !Objects.equals(element.getSuffix(), suffix)) {
+            return suffixRank(suffix);
+        }
+
+        return element.getSuffixRank();
     }
 
 

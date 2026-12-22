@@ -16,6 +16,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.Collections;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
@@ -430,5 +434,90 @@ public class BandwidthThrottlingTest {
         assertTrue(System.currentTimeMillis() - start < 1_000L);
         assertTrue(calls.get() >= 1 && calls.get() <= 2, "calls: " + calls.get());
         assertEquals(1, throttling.getCounter());
+    }
+
+
+    /**
+     * A call which waits for the token store passes after the throttling is disabled, the token store is never called
+     * with an invalid bandwidth
+     *
+     * @throws InterruptedException in case of interrupt
+     */
+    @Test
+    public void testDisableReleasesCallWaitingForTokenStore() throws InterruptedException {
+        for (long waitTime : new long[] {5L, 60_000L}) {
+            for (long disabled : new long[] {BandwidthThrottling.NO_BANDWIDTH, 0L}) {
+                final Set<Long> bandwidths = Collections.newSetFromMap(new ConcurrentHashMap<Long, Boolean>());
+                final CountDownLatch called = new CountDownLatch(1);
+                BandwidthThrottling throttling = new BandwidthThrottling(5, bandwidth -> {
+                    bandwidths.add(bandwidth);
+                    called.countDown();
+                    return waitTime;
+                });
+
+                Thread thread = startWaiting(throttling);
+                called.await();
+                throttling.setBandwidth(disabled);
+                thread.join(20_000L);
+                assertTrue(!thread.isAlive(), "The call still waits.");
+                assertEquals(Collections.singleton(5L), bandwidths);
+                assertEquals(1, throttling.getCounter());
+            }
+        }
+    }
+
+
+    /**
+     * The calls which wait for the local bandwidth pass after the throttling is disabled and give their token back
+     *
+     * @throws InterruptedException in case of interrupt
+     */
+    @Test
+    public void testDisableReleasesCallsWaitingForLocalBandwidth() throws InterruptedException {
+        final CountDownLatch checked = new CountDownLatch(41);
+        BandwidthThrottling throttling = new BandwidthThrottling(1) {
+            private static final long serialVersionUID = 1L;
+
+            /**
+             * @see com.github.toolarium.common.bandwidth.BandwidthThrottling#calculateWaitTime()
+             */
+            @Override
+            protected long calculateWaitTime() {
+                checked.countDown();
+                return super.calculateWaitTime();
+            }
+        };
+
+        // the first call passes, the others would have to wait up to 40 seconds
+        throttling.bandwidthCheck();
+        Thread[] threads = new Thread[40];
+        for (int i = 0; i < threads.length; i++) {
+            threads[i] = startWaiting(throttling);
+        }
+        checked.await();
+        throttling.setBandwidth(BandwidthThrottling.NO_BANDWIDTH);
+        for (Thread thread : threads) {
+            thread.join(20_000L);
+            assertTrue(!thread.isAlive(), "The call still waits.");
+        }
+
+        // the released calls do not count for the bandwidth after the throttling is enabled again
+        assertEquals(41, throttling.getCounter());
+        throttling.setBandwidth(1);
+        assertTrue(throttling.calculateWaitTime() <= 1_000L);
+    }
+
+
+    /**
+     * Starts a thread which calls the bandwidth check once.
+     *
+     * @param throttling the bandwidth throttling
+     * @return the started thread
+     */
+    private static Thread startWaiting(BandwidthThrottling throttling) {
+        Thread thread = new Thread(throttling::bandwidthCheck);
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
     }
 }

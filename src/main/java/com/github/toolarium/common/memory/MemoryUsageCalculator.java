@@ -12,6 +12,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.ref.Reference;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
@@ -43,7 +44,7 @@ import org.slf4j.LoggerFactory;
  * library from a class of a parent or an unrelated class loader (e.g. JDK classes): classes of the own class loader
  * (or a child of it) are cached in a {@link ClassValue}, classes of a parent class loader in a map of this class
  * and classes of an unrelated class loader only during a single traversal. Instances of {@link Class},
- * {@link ClassLoader}, {@link Thread} and {@link Module} as well as the referents of
+ * {@link ClassLoader}, {@link Thread} and {@code Module} as well as the referents of
  * {@link Reference} instances are not followed, since they are shared runtime infrastructure.</p>
  *
  * <p>Limitation: the fields of classes which can neither be made accessible by reflection nor be read by
@@ -56,6 +57,8 @@ import org.slf4j.LoggerFactory;
  */
 public class MemoryUsageCalculator implements IMemoryUsageCalculator {
     private static final Logger LOG = LoggerFactory.getLogger(MemoryUsageCalculator.class);
+    private static final Class<?> MODULE_CLASS;
+    private static final Method TRY_SET_ACCESSIBLE;
     private static final Object UNSAFE;
     private static final Method OBJECT_FIELD_OFFSET;
     private static final MethodHandle GET_OBJECT;
@@ -89,11 +92,27 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
             offsetMethod = offset;
             getHandle = get;
         } catch (Exception e) {
-            LOG.debug("sun.misc.Unsafe not available: {}", e.getMessage());
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("sun.misc.Unsafe not available: {}", e.getMessage());
+            }
         }
         UNSAFE = u;
         OBJECT_FIELD_OFFSET = offsetMethod;
         GET_OBJECT = getHandle;
+
+        // modules only exist since Java 9
+        Class<?> moduleClass = null;
+        Method trySetAccessibleMethod = null;
+        try {
+            moduleClass = Class.forName("java.lang.Module");
+            trySetAccessibleMethod = Field.class.getMethod("trySetAccessible");
+        } catch (ReflectiveOperationException e) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Modules are not available: {}", e.getMessage());
+            }
+        }
+        MODULE_CLASS = moduleClass;
+        TRY_SET_ACCESSIBLE = trySetAccessibleMethod;
     }
 
 
@@ -133,7 +152,7 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
 
     /**
      * Perform the iterative deep traversal. Instances of {@link Class}, {@link ClassLoader}, {@link Thread} and
-     * {@link Module} as well as the referents of {@link Reference} instances are not followed; if the root itself
+     * {@code Module} as well as the referents of {@link Reference} instances are not followed; if the root itself
      * is such an instance, only its shallow size is measured.
      *
      * @param root the root object
@@ -148,16 +167,12 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
         Map<Class<?>, FieldAccessor[]> traversalFieldAccessors = new IdentityHashMap<Class<?>, FieldAccessor[]>();
         Deque<Object> stack = new ArrayDeque<Object>();
+        visited.add(root);
         stack.push(root);
         long total = 0L;
 
         while (!stack.isEmpty()) {
             Object current = stack.pop();
-
-            if (!visited.add(current)) {
-                continue;
-            }
-
             long size = shallowSizeFunction.applyAsLong(current);
             if (size >= 0) {
                 total += size;
@@ -172,7 +187,7 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
                 if (!clazz.getComponentType().isPrimitive()) {
                     // every array with a non-primitive component type is an Object[]
                     for (Object element : (Object[]) current) {
-                        push(stack, element);
+                        push(stack, visited, element);
                     }
                 }
                 continue;
@@ -185,7 +200,7 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
             }
 
             for (FieldAccessor accessor : accessors) {
-                push(stack, accessor.get(current));
+                push(stack, visited, accessor.get(current));
             }
         }
 
@@ -264,13 +279,15 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
 
 
     /**
-     * Pushes a value on the stack if it is not null and should be followed.
+     * Pushes a value on the stack if it is not null, should be followed and was not visited yet. The value is marked
+     * as visited before it is pushed, so that the stack contains each object only once.
      *
      * @param stack the stack
+     * @param visited the visited objects
      * @param value the value
      */
-    private static void push(Deque<Object> stack, Object value) {
-        if (value != null && !isNotTraversable(value)) {
+    private static void push(Deque<Object> stack, Set<Object> visited, Object value) {
+        if (value != null && !isNotTraversable(value) && visited.add(value)) {
             stack.push(value);
         }
     }
@@ -283,7 +300,8 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
      * @return true if the object should not be traversed
      */
     private static boolean isNotTraversable(Object obj) {
-        return obj instanceof Class || obj instanceof ClassLoader || obj instanceof Thread || obj instanceof Module;
+        return obj instanceof Class || obj instanceof ClassLoader || obj instanceof Thread
+                || (MODULE_CLASS != null && MODULE_CLASS.isInstance(obj));
     }
 
 
@@ -291,6 +309,7 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
      * Resolves the field accessors of a class (including all super classes): primitive and static fields are not
      * included, neither are the fields declared by {@link Reference} (referent, queue). Fields which can not be
      * accessed at all (e.g. fields of JDK hidden classes) are ignored and logged once per resolved class at debug level.
+     * The same applies to all fields declared by a class which can not be linked, e.g. if the type of a field is missing.
      *
      * @param clazz the class
      * @return the field accessors
@@ -304,9 +323,10 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
                 Field[] fields;
                 try {
                     fields = c.getDeclaredFields();
-                } catch (RuntimeException e) {
+                } catch (LinkageError | RuntimeException e) {
+                    // e.g. NoClassDefFoundError if the type of a field is an optional dependency which is not available
                     if (LOG.isDebugEnabled()) {
-                        LOG.debug("Could not get declared fields of " + c.getName() + ": " + e.getMessage());
+                        LOG.debug("Could not get declared fields of {}: {}", c.getName(), e.toString());
                     }
                     fields = new Field[0];
                 }
@@ -346,13 +366,13 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
      */
     private static FieldAccessor createFieldAccessor(Field field) {
         try {
-            if (field.trySetAccessible()) {
+            if (trySetAccessible(field)) {
                 return new FieldAccessor(getFieldName(field), MethodHandles.lookup().unreflectGetter(field).asType(GETTER_TYPE));
             }
-        } catch (IllegalAccessException | RuntimeException e) {
+        } catch (IllegalAccessException | InvocationTargetException | LinkageError | RuntimeException e) {
             // e.g. SecurityException: try Unsafe
             if (LOG.isTraceEnabled()) {
-                LOG.trace("Could not set field " + getFieldName(field) + " accessible: " + e.getMessage());
+                LOG.trace("Could not set field " + getFieldName(field) + " accessible: " + e);
             }
         }
 
@@ -369,6 +389,24 @@ public class MemoryUsageCalculator implements IMemoryUsageCalculator {
         }
 
         return null;
+    }
+
+
+    /**
+     * Tries to make a field accessible. On Java 8 there are no modules which could prevent it.
+     *
+     * @param field the field
+     * @return true if the field is accessible
+     * @throws IllegalAccessException if the method can not be called
+     * @throws InvocationTargetException if the access is denied, e.g. by a security manager
+     */
+    private static boolean trySetAccessible(Field field) throws IllegalAccessException, InvocationTargetException {
+        if (TRY_SET_ACCESSIBLE == null) {
+            field.setAccessible(true);
+            return true;
+        }
+
+        return (Boolean) TRY_SET_ACCESSIBLE.invoke(field);
     }
 
 

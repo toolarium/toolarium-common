@@ -13,10 +13,11 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.GregorianCalendar;
 
 
 /**
- * Date converter utility.
+ * Date converter utility. The year, month and day are always values of the Gregorian calendar, independent of the default locale.
  * 
  * @author patrick
  */
@@ -55,7 +56,8 @@ public final class DateUtil {
 
     
     /**
-     * Creates a date from the given data
+     * Creates a date from the given data. The time is the start of the day: it is 00:00 or the first existing time in case
+     * the daylight saving time starts at midnight.
      *
      * @param year the year
      * @param month the month (January starts with 0)
@@ -64,7 +66,16 @@ public final class DateUtil {
      * @throws IllegalArgumentException In case of an invalid date, e.g. 30 February
      */
     public Date createDate(int year, int month, int day) {
-        return createTimeStamp(year, month, day, 0, 0, 0, 0);
+        try {
+            return createTimeStamp(year, month, day, 0, 0, 0, 0);
+        } catch (IllegalArgumentException e) {
+            final Date startOfDay = getStartOfDayWithoutMidnight(year, month, day);
+            if (startOfDay == null) {
+                throw e;
+            }
+
+            return startOfDay;
+        }
     }
     
 
@@ -78,7 +89,7 @@ public final class DateUtil {
      * @throws IllegalArgumentException In case of an invalid date, e.g. 30 February
      */
     public Date createTimeStamp(int year, int month, int day) {
-        final Calendar cal = Calendar.getInstance();
+        final Calendar cal = new GregorianCalendar();
         return createTimeStamp(year, month, day, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), cal.get(Calendar.SECOND), 0);
     }
 
@@ -98,7 +109,7 @@ public final class DateUtil {
      */
     public Date createTimeStamp(int year, int month, int day, int hour, int min, int sec, int miliSec) {
         //return toDate(LocalDateTime.of(year, month + 1, day, hour, min, sec, miliSec * 1000));
-        final Calendar cal = Calendar.getInstance();
+        final Calendar cal = new GregorianCalendar();
         cal.setLenient(false);
         cal.set(Calendar.YEAR, year);
         cal.set(Calendar.MONTH, month);
@@ -123,7 +134,7 @@ public final class DateUtil {
      * @return the local date
      */
     public LocalDate toLocalDate(Date dateToConvert) {
-        return dateToConvert.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        return toInstant(dateToConvert).atZone(ZoneId.systemDefault()).toLocalDate();
     }
 
     
@@ -134,7 +145,7 @@ public final class DateUtil {
      * @return the local date time
      */
     public LocalDateTime toLocalDateTime(Date dateToConvert) {
-        return dateToConvert.toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime();
+        return toInstant(dateToConvert).atZone(ZoneId.systemDefault()).toLocalDateTime();
     }
 
     
@@ -161,6 +172,48 @@ public final class DateUtil {
     
     
     /**
+     * Convert to {@link Instant}. Other than {@link Date#toInstant()} it also supports the sub classes which only contain a
+     * date or a time (java.sql.Date and java.sql.Time).
+     *
+     * @param date the date to convert
+     * @return the instant or null if the date is null
+     */
+    public Instant toInstant(Date date) {
+        if (date == null) {
+            return null;
+        }
+
+        try {
+            // keeps the nanoseconds of a java.sql.Timestamp
+            return date.toInstant();
+        } catch (UnsupportedOperationException e) {
+            // java.sql.Date and java.sql.Time do not support it, the class is not referenced to avoid the dependency to java.sql
+            return Instant.ofEpochMilli(date.getTime());
+        }
+    }
+
+
+    /**
+     * Get the start of a day which has no midnight, because the daylight saving time starts at midnight.
+     *
+     * @param year the year
+     * @param month the month (January starts with 0)
+     * @param day the day (start with 1)
+     * @return the first existing time of the day or null if the day does not exist
+     */
+    private Date getStartOfDayWithoutMidnight(int year, int month, int day) {
+        try {
+            // noon exists on each valid day
+            createTimeStamp(year, month, day, 12, 0, 0, 0);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+
+        return Date.from(LocalDate.of(year, month + 1, day).atStartOfDay(ZoneId.systemDefault()).toInstant());
+    }
+
+
+    /**
      * Parse the time
      * 
      * @param time the time to parse like: 11:22
@@ -173,7 +226,7 @@ public final class DateUtil {
         }
 
         int[] timeFields = parseTimeFields(time);
-        Calendar cal = Calendar.getInstance();
+        Calendar cal = new GregorianCalendar();
         cal.setLenient(false);
         setTimeFields(cal, timeFields);
 
@@ -267,7 +320,7 @@ public final class DateUtil {
 
     
     /**
-     * Parse a date
+     * Parse a date. A date without a time results in the start of the day, see {@link #createDate(int, int, int)}.
      *
      * @param date the date to parse like: 10.02.2004, 10.2.04@11:22
      * @return the date or null if the date is null or empty
@@ -289,7 +342,7 @@ public final class DateUtil {
 
     
     /**
-     * Parse a date
+     * Parse a date. A date without a time results in the start of the day, see {@link #createDate(int, int, int)}.
      *
      * @param date the date to parse like: 10.02.2004, 10.2.04@11:22
      * @param timeSeparator the time separator
@@ -303,7 +356,7 @@ public final class DateUtil {
 
         // surrounding whitespace is ignored
         final String trimmedDate = date.trim();
-        Calendar cal = Calendar.getInstance();
+        Calendar cal = new GregorianCalendar();
         cal.setLenient(false);
         int year = cal.get(Calendar.YEAR);
         int month = cal.get(Calendar.MONTH);
@@ -368,6 +421,14 @@ public final class DateUtil {
         try {
             return cal.getTime();
         } catch (IllegalArgumentException e) {
+            if (idx <= 0) {
+                // no time is given: midnight does not have to exist
+                final Date startOfDay = getStartOfDayWithoutMidnight(year, month, day);
+                if (startOfDay != null) {
+                    return startOfDay;
+                }
+            }
+
             throw new IllegalArgumentException("Invalid start date: " + date);
         }
     }
@@ -456,6 +517,6 @@ public final class DateUtil {
      * @return date as string
      */
     public String toTimestampString(Date date) {
-        return DateTimeFormatter.ISO_INSTANT.format(date.toInstant());
+        return DateTimeFormatter.ISO_INSTANT.format(toInstant(date));
     }
 }

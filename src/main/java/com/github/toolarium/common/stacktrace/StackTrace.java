@@ -624,7 +624,7 @@ public final class StackTrace {
         }
 
         int end = javaElements.length;
-        if (traceSize > 0 && (start + traceSize) < end) {
+        if (traceSize > 0 && traceSize < (end - start)) {
             end = start + traceSize;
         }
 
@@ -632,7 +632,7 @@ public final class StackTrace {
         for (int i = start; i < end; i++) {
             java.lang.StackTraceElement je = javaElements[i];
             String declaringClass = je.getClassName();
-            String moduleName = je.getModuleName();
+            String moduleName = ModuleInformation.getModuleName(je);
             if (moduleName != null && !moduleName.isEmpty()) {
                 declaringClass = moduleName + "/" + declaringClass;
             }
@@ -676,8 +676,9 @@ public final class StackTrace {
             return false;
         }
         
+        String moduleName = ModuleInformation.getModuleName(e);
         for (String s : filteredElementNames) {
-            if (matchesFilter(s, e.getClassName(), e.getModuleName())) {
+            if (matchesFilter(s, e.getClassName(), moduleName)) {
                 return true;
             }
         }
@@ -726,6 +727,6 @@ public final class StackTrace {
         }
 
         String packageName = className.substring(0, packageIdx);
-        return ModuleLayer.boot().findModule(filterModuleName).map(m -> m.getPackages().contains(packageName)).orElse(Boolean.FALSE).booleanValue();
+        return ModuleInformation.isPackageOfModule(filterModuleName, packageName);
     }
 }

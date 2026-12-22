@@ -90,8 +90,10 @@ public final class MemoryUtil {
      * @return the deep memory size in bytes, {@code 0L} for null input, or {@code null} if unavailable
      */
     public Long memoryUsageOf(Object obj) {
-        if (memoryUsageCalculator != null) {
-            return memoryUsageCalculator.memoryUsageOf(obj);
+        // read the field only once, it can be replaced by another thread at any time
+        final IMemoryUsageCalculator calculator = memoryUsageCalculator;
+        if (calculator != null) {
+            return calculator.memoryUsageOf(obj);
         }
         return null;
     }

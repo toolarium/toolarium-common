@@ -62,8 +62,10 @@ public class SecuredValue<T> implements ISecuredValue<T> {
      *
      * @param value the value
      * @return the secured value
+     * @throws IllegalStateException if this value has already been closed or destroyed
      */
     public synchronized SecuredValue<T> setValue(T value) {
+        checkNotDestroyed();
         this.value = value;
         return this;
     }
@@ -75,8 +77,10 @@ public class SecuredValue<T> implements ISecuredValue<T> {
      * @param value the value
      * @param securedValue the secured value
      * @return the secured value
+     * @throws IllegalStateException if this value has already been closed or destroyed
      */
     public synchronized SecuredValue<T> setValue(T value, String securedValue) {
+        checkNotDestroyed();
         this.value = value;
         this.securedValue = securedValue;
         return this;
@@ -171,6 +175,18 @@ public class SecuredValue<T> implements ISecuredValue<T> {
         @SuppressWarnings("unchecked")
         SecuredValue<T> other = (SecuredValue<T>) obj;
         return Objects.equals(securedValue, other.securedValue) && valueEquals(value, other.value);
+    }
+
+
+    /**
+     * Ensures that this value has not been closed or destroyed: a destroyed value must not hold a value again.
+     *
+     * @throws IllegalStateException if this value has already been closed or destroyed
+     */
+    private void checkNotDestroyed() {
+        if (destroyed) {
+            throw new IllegalStateException("SecuredValue has been destroyed");
+        }
     }
 
 

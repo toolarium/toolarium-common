@@ -10,26 +10,42 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.MalformedURLException;
+import java.net.ServerSocket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -49,6 +65,7 @@ public class FileUtilTest {
     private static final String HELLO = "hello";
     private static final String BYE = "bye";
     private static final String TREE = "tree";
+    private static final String ROOT = "/";
     private static final String OUTSIDE = "outside";
     private static final String REAL_FILE = "real.txt";
     private static final String SECRET_FILE = "secret.txt";
@@ -102,8 +119,8 @@ public class FileUtilTest {
     void testSimplifyPathRoot() {
         assertEquals("/etc/passwd", FileUtil.getInstance().simplifyPath("/a/../../etc/passwd"));
         assertEquals("/etc/passwd", FileUtil.getInstance().simplifyPath("\\a\\..\\..\\etc\\passwd"));
-        assertEquals("/", FileUtil.getInstance().simplifyPath("/.."));
-        assertEquals("/", FileUtil.getInstance().simplifyPath("/"));
+        assertEquals(ROOT, FileUtil.getInstance().simplifyPath("/.."));
+        assertEquals(ROOT, FileUtil.getInstance().simplifyPath("/"));
         assertEquals("/a/b/", FileUtil.getInstance().simplifyPath("//a//b//"));
         assertEquals("C:/Windows", FileUtil.getInstance().simplifyPath("C:/../Windows"));
         assertEquals("C:/Windows", FileUtil.getInstance().simplifyPath("C:\\..\\..\\Windows"));
@@ -122,7 +139,7 @@ public class FileUtilTest {
         assertEquals("a/b", FileUtil.getInstance().simplifyPath("a/./b"));
         assertEquals("../secret", FileUtil.getInstance().simplifyPath("./../secret"));
         assertEquals("", FileUtil.getInstance().simplifyPath("."));
-        assertEquals("/", FileUtil.getInstance().simplifyPath("/./"));
+        assertEquals(ROOT, FileUtil.getInstance().simplifyPath("/./"));
 
         // network path (UNC): the root //server/share/ is kept
         assertEquals("//server/share/dir", FileUtil.getInstance().simplifyPath("\\\\server\\share\\dir"));
@@ -130,6 +147,14 @@ public class FileUtilTest {
         assertEquals("//server/share/b", FileUtil.getInstance().simplifyPath("//server/share/a/../../b"));
         assertEquals("//server/share", FileUtil.getInstance().simplifyPath("//server/share"));
         assertEquals("/server/", FileUtil.getInstance().simplifyPath("//server/"));
+
+        // a relative element is no server or share name: it can not be used to leave the root
+        assertEquals("/secret", FileUtil.getInstance().simplifyPath("//../../secret"));
+        assertEquals("/secret", FileUtil.getInstance().simplifyPath("//server/../secret"));
+        assertEquals("/server/secret", FileUtil.getInstance().simplifyPath("//./server/secret"));
+        assertEquals("/server/secret", FileUtil.getInstance().simplifyPath("//server/./secret"));
+        assertEquals(ROOT, FileUtil.getInstance().simplifyPath("\\\\server\\.."));
+        assertEquals("//..server/share../b", FileUtil.getInstance().simplifyPath("//..server/share../a/../b"));
     }
 
 
@@ -160,6 +185,10 @@ public class FileUtilTest {
 
         // the leading double slash of a network path (UNC) is kept
         assertEquals("//server/share/dir/", FileUtil.getInstance().slashify("//server/share//dir/"));
+
+        // a relative element is no server or share name
+        assertEquals("/../share/dir/", FileUtil.getInstance().slashify("//../share//dir/"));
+        assertEquals("/server/./dir/", FileUtil.getInstance().slashify("//server/.//dir/"));
     }
 
 
@@ -269,16 +298,16 @@ public class FileUtilTest {
         for (Path file : files) {
             LOG.debug("Search file => " + file);
         }
-        assertEquals(57, files.size());
+        assertEquals(60, files.size());
 
         files = FileUtil.getInstance().searchFiles(new File("./src/").toPath(), "", TEST);
-        assertEquals(57, files.size());
+        assertEquals(60, files.size());
 
         files = FileUtil.getInstance().searchFiles(new File("./src/").toPath(), "java", TEST);
         for (Path file : files) {
             LOG.debug("Search file => " + file);
         }
-        assertEquals(57, files.size());
+        assertEquals(60, files.size());
     }
 
 
@@ -426,6 +455,62 @@ public class FileUtilTest {
     public void readFileContentByUrlIsUtf8(@TempDir Path tempDir) throws IOException {
         Path file = Files.write(tempDir.resolve("url.txt"), CAFE.getBytes(StandardCharsets.UTF_8));
         assertEquals(CAFE, FileUtil.getInstance().readFileContent(file.toUri().toURL()));
+    }
+
+
+    /**
+     * Reading an entry of an archive does not keep the archive open: it can be replaced and deleted, also on Windows
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of error
+     */
+    @Test
+    public void readFileContentByJarUrlDoesNotKeepArchiveOpen(@TempDir Path tempDir) throws IOException {
+        Path archive = tempDir.resolve("archive.jar");
+        URL url = URI.create("jar:" + archive.toUri() + "!/" + REAL_FILE).toURL();
+
+        for (String content : List.of(HELLO, BYE)) {
+            try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive))) {
+                zip.putNextEntry(new ZipEntry(REAL_FILE));
+                zip.write(content.getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+
+            assertEquals(content, FileUtil.getInstance().readFileContent(url));
+        }
+
+        Files.delete(archive);
+    }
+
+
+    /**
+     * Reading from a server which accepts the connection but never answers ends with a timeout
+     *
+     * @throws IOException in case of error
+     */
+    @Test
+    public void readFileContentByUrlWithTimeout() throws IOException {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            URL url = URI.create("http://" + server.getInetAddress().getHostAddress() + ":" + server.getLocalPort() + "/").toURL();
+            assertTimeoutPreemptively(Duration.ofSeconds(20),
+                () -> assertThrows(SocketTimeoutException.class, () -> FileUtil.getInstance().readFileContent(url, 200)));
+        }
+    }
+
+
+    /**
+     * Read the content of a url with a custom timeout, a negative timeout is rejected
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of error
+     */
+    @Test
+    public void readFileContentByUrlCustomTimeout(@TempDir Path tempDir) throws IOException {
+        URL url = Files.write(tempDir.resolve(REAL_FILE), HELLO.getBytes(StandardCharsets.UTF_8)).toUri().toURL();
+        assertEquals(HELLO, FileUtil.getInstance().readFileContent(url, 1000));
+        assertEquals(HELLO, FileUtil.getInstance().readFileContent(url, 0));
+        assertNull(FileUtil.getInstance().readFileContent((URL) null, 1000));
+        assertThrows(IllegalArgumentException.class, () -> FileUtil.getInstance().readFileContent(url, -1));
     }
 
 
@@ -762,6 +847,220 @@ public class FileUtilTest {
 
 
     /**
+     * The garbage collection to release files is started at most once per second
+     */
+    @Test
+    public void acquireGarbageCollectionOncePerSecond() {
+        final long second = 1_000_000_000L;
+        final long now = System.nanoTime() + 10 * second;
+        assertTrue(FileUtil.getInstance().acquireGarbageCollection(now));
+        assertFalse(FileUtil.getInstance().acquireGarbageCollection(now));
+        assertFalse(FileUtil.getInstance().acquireGarbageCollection(now + second - 1));
+        assertTrue(FileUtil.getInstance().acquireGarbageCollection(now + second));
+    }
+
+
+    /**
+     * An interrupted search ends with an exception instead of an incomplete result, the files are not changed
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of an I/O exception
+     */
+    @Test
+    public void searchFilesInterrupted(@TempDir Path tempDir) throws IOException {
+        Path file = Files.write(tempDir.resolve(REAL_FILE), HELLO.getBytes(StandardCharsets.UTF_8));
+        try {
+            Thread.currentThread().interrupt();
+            assertThrows(ClosedByInterruptException.class, () -> FileUtil.getInstance().searchFiles(tempDir, HELLO));
+            assertThrows(ClosedByInterruptException.class, () -> FileUtil.getInstance().searchAndReplaceFiles(tempDir, HELLO, BYE));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertEquals(HELLO, readString(file));
+        assertEquals(List.of(file), FileUtil.getInstance().searchFiles(tempDir, HELLO));
+    }
+
+
+    /**
+     * A link with another file extension does not hide its target
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of an I/O exception
+     */
+    @Test
+    public void searchFilesByExtensionFindsTargetOfOtherLink(@TempDir Path tempDir) throws IOException {
+        // one link is visited before and one after the file
+        Path file = Files.write(tempDir.resolve(REAL_FILE), HELLO.getBytes(StandardCharsets.UTF_8));
+        try {
+            Files.createSymbolicLink(tempDir.resolve("a.log"), file);
+            Files.createSymbolicLink(tempDir.resolve("z.log"), file);
+        } catch (IOException | UnsupportedOperationException e) {
+            Assumptions.abort("Symbolic links can not be created: " + e.getMessage());
+        }
+
+        assertEquals(List.of(file), FileUtil.getInstance().searchFiles(tempDir, ".txt", HELLO));
+        assertEquals(1, FileUtil.getInstance().searchFiles(tempDir, ".log", HELLO).size());
+        assertEquals(1, FileUtil.getInstance().searchFiles(tempDir, null, HELLO).size());
+    }
+
+
+    /**
+     * Every real directory is walked only once: each level has two links to the next level, which gives 4096 paths
+     * to the last directory
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of an I/O exception
+     * @throws InterruptedException in case the junction command is interrupted
+     */
+    @Test
+    public void searchFilesWalksLinkedDirectoryOnce(@TempDir Path tempDir) throws IOException, InterruptedException {
+        final int levels = 12;
+        for (int i = 0; i <= levels; i++) {
+            Files.createDirectories(tempDir.resolve(TREE + i));
+        }
+
+        Files.write(tempDir.resolve(TREE + levels).resolve(REAL_FILE), HELLO.getBytes(StandardCharsets.UTF_8));
+        for (int i = 0; i < levels; i++) {
+            final Path nextLevel = tempDir.resolve(TREE + (i + 1));
+            createDirectoryLinkOrSkip(tempDir.resolve(TREE + i).resolve(DIRECTORY_LINK), nextLevel);
+            createDirectoryLinkOrSkip(tempDir.resolve(TREE + i).resolve(SUB_DIRECTORY_LINK), nextLevel);
+        }
+
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            assertEquals(1, FileUtil.getInstance().searchFiles(tempDir, null, HELLO, LinkFollowMode.ALL).size());
+            assertEquals(1, FileUtil.getInstance().searchFiles(tempDir, null, HELLO, LinkFollowMode.WITHIN_ROOT).size());
+
+            // a skipped link does not count as visited: the file is found in its real directory
+            assertEquals(1, FileUtil.getInstance().searchFiles(tempDir, null, HELLO, LinkFollowMode.NONE).size());
+        });
+
+        assertTrue(FileUtil.getInstance().removeDirectory(tempDir.resolve(TREE + 0)));
+    }
+
+
+    /**
+     * A file which does not fit into memory is skipped, the files before and after it are processed
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of an I/O exception
+     */
+    @Test
+    public void searchFilesSkipsFileWhichDoesNotFitIntoMemory(@TempDir Path tempDir) throws IOException {
+        final long size = Runtime.getRuntime().maxMemory() + 1;
+        Assumptions.assumeTrue(size <= FileUtil.MAX_FILE_SIZE, "The heap is too large for this test");
+
+        final Path firstFile = Files.write(tempDir.resolve("a.txt"), HELLO.getBytes(StandardCharsets.UTF_8));
+        final Path lastFile = Files.write(tempDir.resolve("z.txt"), HELLO.getBytes(StandardCharsets.UTF_8));
+        final Path largeFile = tempDir.resolve("large.txt");
+        try (SeekableByteChannel channel = Files.newByteChannel(largeFile, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, StandardOpenOption.SPARSE)) {
+            channel.position(size - 1);
+            channel.write(ByteBuffer.wrap(new byte[] {1}));
+        }
+
+        assertEquals(Set.of(firstFile, lastFile), Set.copyOf(FileUtil.getInstance().searchFiles(tempDir, HELLO)));
+        assertEquals(Set.of(firstFile, lastFile), Set.copyOf(FileUtil.getInstance().searchAndReplaceFiles(tempDir, HELLO, BYE)));
+        assertEquals(size, Files.size(largeFile));
+    }
+
+
+    /**
+     * If writing a file fails, its original content is restored, the backup is removed and the other files are changed
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of an I/O exception
+     */
+    @Test
+    public void searchAndReplaceFilesRestoresFileAfterWriteError(@TempDir Path tempDir) throws IOException {
+        final String content = HELLO + " original content";
+        final Path file = Files.write(tempDir.resolve(REAL_FILE), content.getBytes(StandardCharsets.UTF_8));
+        final Path otherFile = Files.write(tempDir.resolve(INNER_FILE), HELLO.getBytes(StandardCharsets.UTF_8));
+        final Set<String> backupFiles = getBackupFiles();
+
+        WriteErrorFileSystem fileSystem = new WriteErrorFileSystem(REAL_FILE, false);
+        List<Path> changedFiles = FileUtil.getInstance().searchAndReplaceFiles(fileSystem.wrap(tempDir), HELLO, BYE);
+        assertEquals(2, fileSystem.getWrites());
+        assertEquals(1, changedFiles.size());
+        assertEquals(otherFile.toString(), changedFiles.get(0).toString());
+        assertEquals(content, readString(file));
+        assertEquals(BYE, readString(otherFile));
+        assertEquals(backupFiles, getBackupFiles());
+    }
+
+
+    /**
+     * If the thread is interrupted while a file is restored, the restore is repeated and the interrupt flag stays set
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of an I/O exception
+     */
+    @Test
+    public void searchAndReplaceFilesRestoresFileInCaseOfInterrupt(@TempDir Path tempDir) throws IOException {
+        final String content = HELLO + " interrupted content";
+        final Path file = Files.write(tempDir.resolve(REAL_FILE), content.getBytes(StandardCharsets.UTF_8));
+        final Set<String> backupFiles = getBackupFiles();
+
+        WriteErrorFileSystem fileSystem = new WriteErrorFileSystem(REAL_FILE, true);
+        final boolean interrupted;
+        try {
+            assertTrue(FileUtil.getInstance().searchAndReplaceFiles(fileSystem.wrap(tempDir), HELLO, BYE).isEmpty());
+        } finally {
+            interrupted = Thread.interrupted();
+        }
+
+        assertTrue(interrupted);
+        assertEquals(3, fileSystem.getWrites());
+        assertEquals(content, readString(file));
+        assertEquals(backupFiles, getBackupFiles());
+    }
+
+
+    /**
+     * Get the names of the existing backup files
+     *
+     * @return the names of the backup files
+     */
+    private Set<String> getBackupFiles() {
+        String[] names = new File(System.getProperty("java.io.tmpdir")).list((dir, name) -> name.startsWith("toolarium-") && name.endsWith(".bak"));
+        return Set.of(names);
+    }
+
+
+    /**
+     * If a file can neither be written nor restored, the call fails and names the damaged file and the kept backup file.
+     * On Windows a shared lock of a file region allows to read and truncate the file but not to write this region.
+     *
+     * @param tempDir the temp directory
+     * @throws IOException in case of an I/O exception
+     */
+    @Test
+    public void searchAndReplaceFilesReportsDamagedFile(@TempDir Path tempDir) throws IOException {
+        Assumptions.assumeTrue(File.separatorChar == '\\', "File locks are only mandatory on Windows");
+        final String content = HELLO + "x".repeat(20000);
+        final Path file = Files.write(tempDir.resolve(REAL_FILE), content.getBytes(StandardCharsets.UTF_8));
+
+        final IOException e;
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ); FileLock lock = channel.lock(10000, 100, true)) {
+            assertTrue(lock.isShared());
+            e = assertThrows(IOException.class, () -> FileUtil.getInstance().searchAndReplaceFiles(tempDir, HELLO, BYE));
+        }
+
+        final Matcher matcher = Pattern.compile("kept in (.*\\.bak)").matcher(e.getMessage());
+        assertTrue(matcher.find(), e.getMessage());
+        final Path backupFile = Paths.get(matcher.group(1));
+        try {
+            assertTrue(e.getMessage().contains(file.toString()), e.getMessage());
+            assertTrue(e.getCause() instanceof IOException);
+            assertEquals(1, e.getSuppressed().length);
+            assertEquals(content, readString(backupFile));
+        } finally {
+            Files.deleteIfExists(backupFile);
+        }
+    }
+
+
+    /**
      * A directory with a junction whose target was deleted is removed completely, the junction itself is removed (M02)
      *
      * @param tempDir the temp directory
@@ -790,12 +1089,29 @@ public class FileUtilTest {
      * @throws IOException in case of an I/O exception
      * @throws InterruptedException in case the command is interrupted
      */
-    private Path createJunctionOrSkip(Path junction, Path target) throws IOException, InterruptedException {
+    private static Path createJunctionOrSkip(Path junction, Path target) throws IOException, InterruptedException {
         Assumptions.assumeTrue(File.separatorChar == '\\', "Junctions are only supported on Windows");
         Process process = new ProcessBuilder("cmd", "/c", "mklink", "/J", junction.toString(), target.toString()).redirectErrorStream(true).start();
         process.getInputStream().readAllBytes();
         Assumptions.assumeTrue(process.waitFor() == 0 && Files.isDirectory(junction), "Junction could not be created");
         return junction;
+    }
+
+
+    /**
+     * Create a link to a directory: a junction on Windows, otherwise a symbolic link. The test is skipped if it is not supported.
+     *
+     * @param link the link to create
+     * @param target the target directory
+     * @throws IOException in case of an I/O exception
+     * @throws InterruptedException in case the junction command is interrupted
+     */
+    static void createDirectoryLinkOrSkip(Path link, Path target) throws IOException, InterruptedException {
+        if (File.separatorChar == '\\') {
+            createJunctionOrSkip(link, target);
+        } else {
+            createSymbolicLinkOrSkip(link, target);
+        }
     }
 
 
@@ -806,7 +1122,7 @@ public class FileUtilTest {
      * @param target the target of the link
      * @return the created link
      */
-    private Path createSymbolicLinkOrSkip(Path link, Path target) {
+    private static Path createSymbolicLinkOrSkip(Path link, Path target) {
         try {
             return Files.createSymbolicLink(link, target);
         } catch (IOException | UnsupportedOperationException | SecurityException e) {

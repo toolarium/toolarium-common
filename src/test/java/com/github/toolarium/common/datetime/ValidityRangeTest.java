@@ -11,6 +11,13 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.lang.reflect.Constructor;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
 
@@ -150,5 +157,85 @@ public class ValidityRangeTest {
 
         assertEquals("[2026-01-01T00:00:00Z, 2026-02-01T00:00:00Z)", ValidityRange.of(JAN, FEB).toString());
         assertEquals("[2026-01-01T00:00:00Z, 9999-12-31T12:00:00Z)", ValidityRange.of(JAN, Instant.MAX).toString());
+    }
+
+
+    /**
+     * Test the serialization: the configured maximum valid till is not applied to an existing range.
+     *
+     * @throws Exception in case of an error
+     */
+    @Test
+    public void testSerialization() throws Exception {
+        final ValidityRange range = ValidityRange.of(JAN, APR);
+        final byte[] data = serialize(range);
+        try {
+            ValidityRange.setMaxValidTill(FEB);
+            assertEquals(range, deserialize(data));
+        } finally {
+            ValidityRange.setMaxValidTill(ValidityRange.DEFAULT_MAX_VALID_TILL);
+        }
+    }
+
+
+    /**
+     * Test that an invalid range is rejected by the deserialization.
+     *
+     * @throws Exception in case of an error
+     */
+    @Test
+    public void testDeserializeInvalidRange() throws Exception {
+        assertInvalidRange(FEB, JAN);
+        assertInvalidRange(JAN, JAN);
+        assertInvalidRange(null, JAN);
+        assertInvalidRange(JAN, null);
+    }
+
+
+    /**
+     * Assert that the range is rejected by the deserialization.
+     *
+     * @param validFrom the invalid valid from
+     * @param validTill the invalid valid till
+     * @throws Exception in case of an error
+     */
+    private void assertInvalidRange(Instant validFrom, Instant validTill) throws Exception {
+        // the constructor does not validate the values
+        Constructor<ValidityRange> constructor = ValidityRange.class.getDeclaredConstructor(Instant.class, Instant.class);
+        constructor.setAccessible(true);
+        byte[] data = serialize(constructor.newInstance(validFrom, validTill));
+        assertThrows(InvalidObjectException.class, () -> deserialize(data));
+    }
+
+
+    /**
+     * Serialize a range.
+     *
+     * @param range the range
+     * @return the serialized range
+     * @throws IOException in case of an error
+     */
+    private byte[] serialize(ValidityRange range) throws IOException {
+        ByteArrayOutputStream result = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(result)) {
+            out.writeObject(range);
+        }
+
+        return result.toByteArray();
+    }
+
+
+    /**
+     * Deserialize a range.
+     *
+     * @param data the serialized range
+     * @return the range
+     * @throws IOException in case of an error
+     * @throws ClassNotFoundException in case a class can not be found
+     */
+    private Object deserialize(byte[] data) throws IOException, ClassNotFoundException {
+        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(data))) {
+            return in.readObject();
+        }
     }
 }

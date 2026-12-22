@@ -5,15 +5,20 @@
  */
 package com.github.toolarium.common.util;
 
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,6 +49,7 @@ public final class ClassPathUtil {
     private static final String META_INF_SUFFIX = "/META-INF";
     private static final String META_INF_VERSIONS = "META-INF/versions/";
     private static final String CLASS_EXTENSION = ".class";
+    private static final int CLASS_FILE_MAGIC = 0xCAFEBABE;
     private static final Logger LOG = LoggerFactory.getLogger(ClassPathUtil.class);
     private final char[] fileSeparators;
     private final Map<String, String> classPaths;
@@ -475,38 +481,29 @@ public final class ClassPathUtil {
      * @param c the classes
      */
     private void addClassesInFileSystem(File file, String basePath, ClassList c) {
-        addClassesInFileSystem(file, basePath, c, new HashSet<String>());
-    }
+        final Set<String> visitedDirectories = new HashSet<String>();
+        final Deque<File> linkedDirectories = new ArrayDeque<File>();
+        final List<File> files = new ArrayList<File>();
+        boolean hasLinks = false;
+        linkedDirectories.add(file);
 
+        // linked directories are visited at the end, so that a class is found by its real package and not by the name of a link
+        while (!linkedDirectories.isEmpty()) {
+            addFilesInFileSystem(linkedDirectories.poll(), files, visitedDirectories, linkedDirectories);
+            hasLinks = hasLinks || !linkedDirectories.isEmpty();
+        }
 
-    /**
-     * Add all classes in the file system if it is a class. Every directory is only visited once, which prevents
-     * endless recursion in case of symbolic link cycles.
-     *
-     * @param file the files
-     * @param basePath the base path
-     * @param c the classes
-     * @param visitedDirectories the canonical paths of the already visited directories
-     */
-    private void addClassesInFileSystem(File file, String basePath, ClassList c, Set<String> visitedDirectories) {
-        if (file.isDirectory()) {
-            if (!visitedDirectories.add(toCanonicalPath(file))) {
-                return; // already visited (symbolic link cycle)
+        for (File f : files) {
+            String name = f.getPath().substring(basePath.length() + 1);
+            if (hasLinks && name.endsWith(CLASS_EXTENSION)) {
+                // a directory is only visited by one of its names, which is not necessarily the package of its classes
+                name = getClassFileName(f, basePath, name);
             }
-
-            File[] files = file.listFiles();
-            if (files != null) {
-                for (int i = 0; i < files.length; i++) {
-                    addClassesInFileSystem(files[i], basePath, c, visitedDirectories);
-                }
-            }
-        } else {
-            String name = file.getPath().substring(basePath.length() + 1);
             // URL url = new URL("jar", "", "file:/" + file.getAbsolutePath());
 
             URL url = null;
             try {
-                url = file.toURI().toURL();
+                url = f.toURI().toURL();
             } catch (MalformedURLException e) {
                 // NOP
             }
@@ -517,15 +514,132 @@ public final class ClassPathUtil {
 
 
     /**
-     * Get the canonical path of a file, the absolute path in case it can not be resolved
+     * Add all files in the file system. Every directory is only visited once, which prevents
+     * endless recursion in case of symbolic link cycles.
+     *
+     * @param file the file or directory
+     * @param foundFiles the found files
+     * @param visitedDirectories the real paths of the already visited directories
+     * @param linkedDirectories the linked directories which are found, they have to be visited later
+     */
+    private void addFilesInFileSystem(File file, List<File> foundFiles, Set<String> visitedDirectories, Deque<File> linkedDirectories) {
+        if (file.isDirectory()) {
+            final String realPath = toRealPath(file);
+            if (!visitedDirectories.add(realPath)) {
+                return; // already visited (symbolic link cycle)
+            }
+
+            File[] files = file.listFiles();
+            if (files != null) {
+                for (int i = 0; i < files.length; i++) {
+                    if (files[i].isDirectory() && !toRealPath(files[i]).equals(new File(realPath, files[i].getName()).getPath())) {
+                        linkedDirectories.add(files[i]);
+                    } else {
+                        addFilesInFileSystem(files[i], foundFiles, visitedDirectories, linkedDirectories);
+                    }
+                }
+            }
+        } else {
+            foundFiles.add(file);
+        }
+    }
+
+
+    /**
+     * Get the name of a class file by the class name which is stored in the file
+     *
+     * @param file the class file
+     * @param basePath the base path
+     * @param name the name of the file relative to the base path
+     * @return the name which belongs to the package of the class, the given name if the class is not available by this name
+     */
+    private String getClassFileName(File file, String basePath, String name) {
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file.toPath())))) {
+            final String className = readClassName(in);
+            if (className != null && new File(basePath, className + CLASS_EXTENSION).isFile()) {
+                return className + CLASS_EXTENSION;
+            }
+        } catch (IOException | InvalidPathException | SecurityException e) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Could not read class name of {}: {}", file, e.getMessage());
+            }
+        }
+
+        return name;
+    }
+
+
+    /**
+     * Read the class name of a class file, see the class file format of the Java virtual machine specification
+     *
+     * @param in the content of the class file
+     * @return the class name with slashes as separator or null if it is not a supported class file
+     * @throws IOException in case of an I/O exception
+     */
+    private String readClassName(DataInputStream in) throws IOException {
+        if (in.readInt() != CLASS_FILE_MAGIC) {
+            return null;
+        }
+
+        in.readInt(); // version
+        final int size = in.readUnsignedShort();
+        final Map<Integer, String> names = new HashMap<Integer, String>();
+        final Map<Integer, Integer> classNameIndexes = new HashMap<Integer, Integer>();
+        int i = 1;
+        while (i < size) {
+            switch (in.readUnsignedByte()) {
+                case 1: // utf8
+                    names.put(i, in.readUTF());
+                    break;
+                case 7: // class
+                    classNameIndexes.put(i, in.readUnsignedShort());
+                    break;
+                case 8: // string
+                case 16: // method type
+                case 19: // module
+                case 20: // package
+                    in.readUnsignedShort();
+                    break;
+                case 15: // method handle
+                    in.readUnsignedByte();
+                    in.readUnsignedShort();
+                    break;
+                case 3: // integer
+                case 4: // float
+                case 9: // field
+                case 10: // method
+                case 11: // interface method
+                case 12: // name and type
+                case 17: // dynamic
+                case 18: // invoke dynamic
+                    in.readInt();
+                    break;
+                case 5: // long
+                case 6: // double
+                    in.readLong();
+                    i++; // uses two entries
+                    break;
+                default:
+                    return null;
+            }
+            i++;
+        }
+
+        in.readUnsignedShort(); // access flags
+        return names.get(classNameIndexes.get(in.readUnsignedShort()));
+    }
+
+
+    /**
+     * Get the real path of a file (links are resolved), the absolute path in case it can not be resolved
      *
      * @param file the file
-     * @return the canonical path
+     * @return the real path
      */
-    private String toCanonicalPath(File file) {
+    private String toRealPath(File file) {
         try {
-            return file.getCanonicalPath();
-        } catch (IOException | SecurityException e) {
+            return file.toPath().toRealPath().toString(); // resolves also a junction on Windows, other than getCanonicalPath with Java 8
+        } catch (IOException | InvalidPathException | SecurityException e) {
             return file.getAbsolutePath();
         }
     }

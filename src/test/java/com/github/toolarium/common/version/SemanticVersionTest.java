@@ -1441,4 +1441,33 @@ public class SemanticVersionTest extends AbstractVersionTest {
             }
         }
     }
+
+
+    /**
+     * An increment which exceeds the maximum number is rejected for all version types, negative increments are allowed
+     */
+    @Test
+    public void testIncrementOverflow() {
+        final String max = "" + Integer.MAX_VALUE;
+        for (VersionType type : VersionType.values()) {
+            final SemanticVersion major = new SemanticVersion(max + ".2.3", type);
+            final SemanticVersion minor = new SemanticVersion("1." + max + ".3", type);
+            final SemanticVersion patch = new SemanticVersion("1.2." + max, type);
+            assertThrows(IllegalArgumentException.class, () -> major.nextMajor());
+            assertThrows(IllegalArgumentException.class, () -> major.withIncrementMajor());
+            assertThrows(IllegalArgumentException.class, () -> major.withIncrementMajor(Integer.MAX_VALUE));
+            assertThrows(IllegalArgumentException.class, () -> minor.nextMinor());
+            assertThrows(IllegalArgumentException.class, () -> minor.withIncrementMinor());
+            assertThrows(IllegalArgumentException.class, () -> minor.withIncrementMinor(Integer.MAX_VALUE));
+            assertThrows(IllegalArgumentException.class, () -> patch.nextPatch());
+            assertThrows(IllegalArgumentException.class, () -> patch.withIncrementPatch());
+            assertThrows(IllegalArgumentException.class, () -> patch.withIncrementPatch(Integer.MAX_VALUE));
+
+            // the other numbers can still be incremented, also up to the maximum
+            assertEquals("2.0.0", minor.nextMajor().toString());
+            assertEquals("1.3.0", patch.nextMinor().toString());
+            assertEquals("1.2." + max, new SemanticVersion(V1_2_3, type).withIncrementPatch(Integer.MAX_VALUE - 3).toString());
+            assertEquals("1.1.3", new SemanticVersion(V1_2_3, type).withIncrementMinor(-1).toString());
+        }
+    }
 }

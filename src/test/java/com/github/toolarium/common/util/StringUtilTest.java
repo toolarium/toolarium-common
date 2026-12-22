@@ -615,4 +615,34 @@ public class StringUtilTest {
         assertEquals(Arrays.asList(), StringUtil.getInstance().findSimilar(null, candidates, 2, true));
         assertEquals(Arrays.asList(), StringUtil.getInstance().findSimilar("timeot", null, 2, true));
     }
+
+
+    /**
+     * Test find similar with candidates of a different length: the length is the number of code points and the maximum
+     * distance is inclusive.
+     */
+    @Test
+    public void testFindSimilarLength() {
+        // each emoji is one code point, but two characters
+        String twoFaces = GRINNING_FACE + BEAMING_FACE;
+        List<String> candidates = Arrays.asList("", "Q", GRINNING_FACE, twoFaces, twoFaces + GRINNING_FACE, twoFaces + twoFaces);
+        assertEquals(Arrays.asList(twoFaces), StringUtil.getInstance().findSimilar(twoFaces, candidates, 0, true));
+        assertEquals(Arrays.asList(twoFaces, GRINNING_FACE, twoFaces + GRINNING_FACE), StringUtil.getInstance().findSimilar(twoFaces, candidates, 1, true));
+        assertEquals(Arrays.asList(twoFaces, GRINNING_FACE, twoFaces + GRINNING_FACE, "", "Q", twoFaces + twoFaces),
+                     StringUtil.getInstance().findSimilar(twoFaces, candidates, 2, true));
+
+        // the upper case of the sharp s has two characters, it is compared as one code point
+        assertEquals(Arrays.asList("STRASSE"), StringUtil.getInstance().findSimilar("straße", Arrays.asList("STRASSE", "STRASSEN"), 2, true));
+    }
+
+
+    /**
+     * Test that find similar with a very long input ignores the short candidates and still finds a similar long candidate.
+     */
+    @Test
+    public void testFindSimilarLongInput() {
+        String input = StringUtil.getInstance().newString('x', 2000);
+        List<String> candidates = Arrays.asList(TIMEOUT, input + "y", SLASH, input);
+        assertEquals(Arrays.asList(input, input + "y"), StringUtil.getInstance().findSimilar(input, candidates, 2, false));
+    }
 }

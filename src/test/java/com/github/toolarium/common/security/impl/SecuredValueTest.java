@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -103,5 +104,22 @@ public class SecuredValueTest {
         assertTrue(stringValue.isDestroyed());
         assertNull(stringValue.getValue());
         assertEquals(MASK, stringValue.toString());
+    }
+
+
+    /**
+     * Test that a destroyed value does not accept a new value.
+     */
+    @Test
+    public void testSetValueAfterDestroy() {
+        SecuredValue<String> value = new SecuredValue<String>("first");
+        value.setValue("second");
+        assertEquals("second", value.getValue());
+
+        value.destroy();
+        assertThrows(IllegalStateException.class, () -> value.setValue("third"));
+        assertThrows(IllegalStateException.class, () -> value.setValue("third", "t..."));
+        assertTrue(value.isDestroyed());
+        assertNull(value.getValue());
     }
 }

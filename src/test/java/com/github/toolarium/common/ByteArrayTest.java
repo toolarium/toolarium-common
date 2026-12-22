@@ -38,6 +38,7 @@ public class ByteArrayTest {
     private static final String TEST_STRING = "12345678901234567890";
     private static final String X_STR = "X";
     private static final String SPACE_STR = " ";
+    private static final String THREE_SPACES = "   ";
     private static final String ABC_STR = "abc";
 
 
@@ -397,7 +398,7 @@ public class ByteArrayTest {
         array.trimRight((byte) ' ');
         assertEquals("", array.toString());
 
-        array = new ByteArray("   ");
+        array = new ByteArray(THREE_SPACES);
         array.trimRight((byte) ' ');
         assertEquals("", array.toString());
 
@@ -421,7 +422,7 @@ public class ByteArrayTest {
         array.trimLeft((byte) ' ');
         assertEquals("", array.toString());
 
-        array = new ByteArray("   ");
+        array = new ByteArray(THREE_SPACES);
         array.trimLeft((byte) ' ');
         assertEquals("", array.toString());
 
@@ -454,9 +455,9 @@ public class ByteArrayTest {
         array.replace((byte) 'T', (byte) 'B');
         assertEquals("", array.toString());
 
-        array = new ByteArray("   ");
+        array = new ByteArray(THREE_SPACES);
         array.replace((byte) 'T', (byte) 'B');
-        assertEquals("   ", array.toString());
+        assertEquals(THREE_SPACES, array.toString());
 
         array = new ByteArray("Test");
         array.replace((byte) 'T', (byte) 'B');
@@ -481,7 +482,7 @@ public class ByteArrayTest {
         array = new ByteArray("");
         assertEquals(-1, array.indexOf((byte) 'T'));
 
-        array = new ByteArray("   ");
+        array = new ByteArray(THREE_SPACES);
         assertEquals(-1, array.indexOf((byte) 'T'));
 
         array = new ByteArray("Test ");
@@ -1080,5 +1081,99 @@ public class ByteArrayTest {
         assertEquals(-1, erased.lastIndexOf((byte) 'a'));
         assertFalse(erased.startsWith((byte) 'a'));
         assertEquals(small.hashCode(), erased.hashCode());
+    }
+
+
+    /**
+     * Trimming at the left is done in place: the freed bytes are wiped, a byte buffer keeps the data if nothing is trimmed
+     */
+    @Test
+    @SuppressWarnings("resource")
+    public void testTrimLeftInPlace() {
+        final byte space = (byte) ' ';
+        ByteArray array = new ByteArray(ABC_STR);
+        ByteBuffer view = array.toByteBuffer();
+        assertEquals(ABC_STR, array.trim(space).toString());
+        assertEquals(ABC_STR, StandardCharsets.UTF_8.decode(view).toString());
+
+        array = new ByteArray("  " + ABC_STR);
+        view = array.toByteBuffer();
+        assertEquals(3, array.read(ByteBuffer.allocate(3)));
+        assertEquals(ABC_STR, array.trimLeft(space).toString());
+        assertEquals(ABC_STR + "\0\0", StandardCharsets.UTF_8.decode(view).toString());
+
+        // the read position is moved with the data
+        ByteBuffer dst = ByteBuffer.allocate(5);
+        assertEquals(2, array.read(dst));
+        assertEquals((byte) 'b', dst.get(0));
+
+        array = new ByteArray(THREE_SPACES);
+        view = array.toByteBuffer();
+        assertEquals(0, array.trimLeft(space).length());
+        assertEquals("\0\0\0", StandardCharsets.UTF_8.decode(view).toString());
+        assertEquals(X_STR, array.append(X_STR).toString());
+    }
+
+
+    /**
+     * The copies are independent of the source, also for empty data and for the array itself as argument
+     */
+    @Test
+    @SuppressWarnings("resource")
+    public void testCopiesAreIndependent() {
+        final ByteArray array = new ByteArray().append(ABC_STR);
+        final ByteArray copy = array.getBytes();
+        final ByteArray reversed = array.reverse();
+        final ByteArray concated = array.concat(array);
+        final ByteArray concatedByte = array.concat((byte) 'd');
+        array.set(0, (byte) 'z');
+        assertEquals(ABC_STR, copy.toString());
+        assertEquals("cba", reversed.toString());
+        assertEquals("abcabc", concated.toString());
+        assertEquals("abcd", concatedByte.toString());
+        assertEquals("abcX", copy.append(X_STR).toString());
+        assertEquals("zbczbc", array.append(array).toString());
+
+        final ByteArray empty = new ByteArray();
+        assertEquals(0, empty.reverse().length());
+        assertEquals(0, empty.concat(empty).length());
+        assertEquals("", empty.toHex());
+        assertEquals(X_STR, empty.concat((byte) 'X').toString());
+        assertEquals(X_STR, empty.getBytes().append(X_STR).toString());
+        assertEquals(0, empty.length());
+        assertThrows(NullPointerException.class, () -> array.concat(null));
+    }
+
+
+    /**
+     * Writes the own data, with and without growth of the internal array
+     */
+    @Test
+    @SuppressWarnings("resource")
+    public void testWriteOwnData() {
+        final ByteArray array = new ByteArray(ABC_STR);
+        for (int i = 1; i <= 7; i++) {
+            ByteBuffer view = array.toByteBuffer();
+            final int length = array.length();
+            assertEquals(length, array.write(view));
+            assertEquals(0, view.remaining());
+            assertEquals(2 * length, array.length());
+        }
+        assertEquals(ABC_STR.repeat(128), array.toString());
+    }
+
+
+    /**
+     * Test the hex string of all byte values
+     */
+    @Test
+    public void testToHexAllBytes() {
+        final ByteArray array = new ByteArray();
+        final StringBuilder expected = new StringBuilder();
+        for (int i = 0; i < 256; i++) {
+            array.append((byte) i);
+            expected.append(String.format("%02X", i));
+        }
+        assertEquals(expected.toString(), array.toHex());
     }
 }

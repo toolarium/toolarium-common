@@ -17,7 +17,6 @@ import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Locale;
 
 
 /**
@@ -26,6 +25,11 @@ import java.util.Locale;
  * <p>The predefined constants ({@link #NL}, {@link #CR}, {@link #TAB}, {@link #SPACE}, {@link #DOT} and {@link #EMPTY})
  * are read-only: all methods which would modify them throw an {@link UnsupportedOperationException}. Methods which
  * return a copy (e.g. {@link #getBytes()}, {@link #clone()}, {@link #concat(ByteArray)}) return a modifiable instance.</p>
+ *
+ * <p>This class is not thread-safe, except for the predefined constants: if an instance is used by several threads and
+ * at least one of them modifies it, the caller has to synchronize all accesses. This also applies to the use as a channel:
+ * in contrast to other channels, concurrent calls of {@link #write(ByteBuffer)} or {@link #read(ByteBuffer)} do not block
+ * each other.</p>
  *
  * @author patrick
  */
@@ -58,6 +62,9 @@ public class ByteArray
 
     /** The maximum array size, some JVMs reserve header words in an array */
     private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+
+    /** The hex digits */
+    private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
 
     /** The names of the serialized fields */
     private static final String FIELD_BYTES = "bytes";
@@ -368,10 +375,7 @@ public class ByteArray
             reversed[i] = bytes[length - 1 - i];
         }
 
-        ByteArray array = new ByteArray(length);
-        System.arraycopy(reversed, 0, array.bytes, 0, length);
-        array.length = length;
-        return array;
+        return new ByteArray(reversed, true);
     }
     
     
@@ -433,17 +437,8 @@ public class ByteArray
             }
         }
 
-        if (count == length) {
-            shrink(0);
-        } else {
-            ByteArray trimmed = getBytes(count, length);
-            // wipe the old data, it is replaced by the trimmed copy
-            Arrays.fill(bytes, 0, length, (byte) 0);
-            length = trimmed.length;
-            bytes = trimmed.bytes;
-        }
-
-        readPosition = Math.max(0, readPosition - count);
+        // shifts the data in place and wipes the freed bytes, nothing is changed if the count is 0
+        chopLeft(count);
         return this;
     }    
     
@@ -744,10 +739,8 @@ public class ByteArray
         StringBuilder hexNumber = new StringBuilder(length * 2);
         for (int i = 0; i < length; i++) {
             int b = bytes[i] & 0xFF;
-            if (b < 0x10) {
-                hexNumber.append('0');
-            }
-            hexNumber.append(Integer.toHexString(b).toUpperCase(Locale.ROOT));
+            hexNumber.append(HEX_DIGITS[b >>> 4]);
+            hexNumber.append(HEX_DIGITS[b & 0x0F]);
         }
 
         return hexNumber.toString();
@@ -856,7 +849,7 @@ public class ByteArray
      * @return the bytes (copy)
      */
     public ByteArray getBytes() {
-        return new ByteArray(toBytes());
+        return new ByteArray(toBytes(), true);
     }    
     
     
@@ -909,9 +902,8 @@ public class ByteArray
      * @return the concated byte array (copy)
      */
     public ByteArray concat(byte b) {
-        byte[] r = toBytes();
-        ByteArray array = new ByteArray(r.length + 1);
-        array.append(r);
+        ByteArray array = new ByteArray(length + 1);
+        array.append(this);
         array.append(b);
         return array;
     }
@@ -923,9 +915,8 @@ public class ByteArray
      * @return the concated byte array (copy)
      */
     public ByteArray concat(ByteArray b) {
-        byte[] r = toBytes();
-        ByteArray array = new ByteArray(r.length + b.length());
-        array.append(r);
+        ByteArray array = new ByteArray(length + b.length());
+        array.append(this);
         array.append(b);
         return array;
     }    
@@ -1068,9 +1059,9 @@ public class ByteArray
             return 0;
         }
 
-        byte[] d = new byte[size];
-        src.get(d);
-        append(d);
+        crowUpDataSize(size);
+        src.get(bytes, length, size);
+        length += size;
         return size;
     }
 

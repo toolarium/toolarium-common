@@ -5,7 +5,6 @@
  */
 package com.github.toolarium.common.security;
 
-import java.lang.ref.Cleaner;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharsetEncoder;
@@ -50,10 +49,10 @@ import javax.security.auth.Destroyable;
  *
  * <h2>GC safety net</h2>
  *
- * <p>This class registers a {@link Cleaner} action on construction. If
- * {@link #close()} or {@link #destroy()} is never called, the Cleaner will zero the
+ * <p>This class registers an action at the cleaner of the JVM on construction. If
+ * {@link #close()} or {@link #destroy()} is never called, the cleaner will zero the
  * off-heap buffer automatically when the object becomes unreachable and is garbage
- * collected. For the strongest guarantee — including deterministic zeroing timing —
+ * collected. For the strongest guarantee, including deterministic zeroing timing,
  * always use this class in a try-with-resources block.
  *
  * <h2>Preferred usage pattern</h2>
@@ -84,11 +83,9 @@ import javax.security.auth.Destroyable;
  */
 public final class SecureSecret implements AutoCloseable, Destroyable {
 
-    private static final Cleaner CLEANER = Cleaner.create();
-
     private final ByteBuffer buffer;
     private final int capacity;
-    private final Cleaner.Cleanable cleanable;
+    private final Runnable cleanable;
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock(true);
     private volatile boolean destroyed = false;
 
@@ -111,7 +108,7 @@ public final class SecureSecret implements AutoCloseable, Destroyable {
         } finally {
             Arrays.fill(secret, (byte) 0); // wipe the input also in case of an error
         }
-        cleanable = CLEANER.register(this, new ZeroAction(buffer, capacity));
+        cleanable = SecretCleaner.register(this, new ZeroAction(buffer, capacity));
     }
 
     /**
@@ -146,7 +143,7 @@ public final class SecureSecret implements AutoCloseable, Destroyable {
                 wipeByteBuffer(encoded);
             }
         }
-        cleanable = CLEANER.register(this, new ZeroAction(buffer, capacity));
+        cleanable = SecretCleaner.register(this, new ZeroAction(buffer, capacity));
     }
 
     /**
@@ -311,7 +308,7 @@ public final class SecureSecret implements AutoCloseable, Destroyable {
         lock.writeLock().lock();
         try {
             if (!destroyed) {
-                cleanable.clean();
+                cleanable.run();
                 destroyed = true;
             }
         } finally {
@@ -544,10 +541,10 @@ public final class SecureSecret implements AutoCloseable, Destroyable {
     }
 
     /**
-     * Safety-net zeroing action registered with {@link Cleaner}.
+     * Safety-net zeroing action registered with {@link SecretCleaner}.
      *
-     * <p>Holds only the direct buffer and its capacity — no reference to the enclosing
-     * {@link SecureSecret} — so the Cleaner's reference does not prevent GC of the secret.
+     * <p>Holds only the direct buffer and its capacity, no reference to the enclosing
+     * {@link SecureSecret}, so the cleaner's reference does not prevent GC of the secret.
      * Invoked by {@link #destroy()} for explicit zeroing and, as a fallback, when the
      * secret becomes unreachable without {@link #destroy()} having been called.
      */

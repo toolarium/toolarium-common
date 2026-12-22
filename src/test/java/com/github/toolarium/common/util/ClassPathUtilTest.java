@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.github.toolarium.common.statistic.IStatisticCounter;
@@ -20,17 +21,23 @@ import com.github.toolarium.common.statistic.StatisticCounter;
 import com.github.toolarium.common.statistic.StatisticCounterTest;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -306,6 +313,7 @@ public class ClassPathUtilTest {
                 PercentileHistogram.class.getName(),
                 PercentileHistogramTest.class.getName(),
                 PercentileHistogramTest.class.getName() + "$1",
+                PercentileHistogramTest.class.getName() + "$2",
                 StatisticCounter.class.getName(),
                 StatisticCounterTest.class.getName(),
                 StatisticCounterTest.class.getName() + "$1"
@@ -433,5 +441,96 @@ public class ClassPathUtilTest {
         assertNotNull(classList);
         assertTrue(classPathUtil.checkClassByName(ClassPathUtilTest.class.getName()));
         assertSame(classList, classesField.get(classPathUtil));
+    }
+
+
+    /**
+     * A class which is reachable by overlapping links is found by its real package, links to a parent directory do not
+     * lead to an endless scan
+     *
+     * @param tempDir the temp directory
+     * @throws Exception in case of error
+     */
+    @Test
+    public void overlappingDirectoryLinks(@TempDir Path tempDir) throws Exception {
+        final Path root = Files.createDirectories(tempDir.resolve("root"));
+        final Path external = Files.createDirectories(tempDir.resolve("external"));
+        final Path packageDirectory = Files.createDirectories(external.resolve("github/toolarium/common/util"));
+        copyClassFile(packageDirectory);
+        FileUtilTest.createDirectoryLinkOrSkip(root.resolve("aaa"), packageDirectory);
+        FileUtilTest.createDirectoryLinkOrSkip(root.resolve("com"), external);
+        for (int i = 0; i < 4; i++) {
+            FileUtilTest.createDirectoryLinkOrSkip(packageDirectory.resolve("loop" + i), root);
+            FileUtilTest.createDirectoryLinkOrSkip(external.resolve("loop" + i), external);
+        }
+
+        assertOnlyRealClassName(root);
+    }
+
+
+    /**
+     * A class in a directory with another name than its package is found by the link which has the name of the package
+     *
+     * @param tempDir the temp directory
+     * @throws Exception in case of error
+     */
+    @Test
+    public void directoryLinkWithPackageName(@TempDir Path tempDir) throws Exception {
+        final Path directory = Files.createDirectories(tempDir.resolve("aaa"));
+        copyClassFile(directory);
+        Files.write(directory.resolve("Invalid.class"), new byte[] {1, 2, 3});
+        final Path parent = Files.createDirectories(tempDir.resolve("com/github/toolarium/common"));
+        FileUtilTest.createDirectoryLinkOrSkip(parent.resolve("util"), directory);
+
+        assertOnlyRealClassName(tempDir);
+        assertTrue(createClassPathUtil(tempDir).checkClassByName("aaa.Invalid"));
+    }
+
+
+    /**
+     * Copy the class file of the ClassPathUtil
+     *
+     * @param directory the target directory
+     * @throws IOException in case of an I/O exception
+     */
+    private void copyClassFile(Path directory) throws IOException {
+        final String fileName = ClassPathUtil.class.getSimpleName() + ".class";
+        try (InputStream inputStream = ClassPathUtil.class.getResourceAsStream(fileName)) {
+            Files.copy(inputStream, directory.resolve(fileName));
+        }
+    }
+
+
+    /**
+     * Assert that the ClassPathUtil class is only found by its real name
+     *
+     * @param root the only class path entry
+     * @throws ReflectiveOperationException in case of error
+     */
+    private void assertOnlyRealClassName(Path root) throws ReflectiveOperationException {
+        final ClassPathUtil classPathUtil = createClassPathUtil(root);
+        final List<String> result = assertTimeoutPreemptively(Duration.ofSeconds(30), () -> classPathUtil.searchClassByName(ClassPathUtil.class.getSimpleName()));
+        assertEquals(Collections.singletonList(ClassPathUtil.class.getName()), result);
+    }
+
+
+    /**
+     * Create a new instance with only one class path entry
+     *
+     * @param root the class path entry
+     * @return the new instance
+     * @throws ReflectiveOperationException in case of error
+     */
+    @SuppressWarnings("unchecked")
+    private ClassPathUtil createClassPathUtil(Path root) throws ReflectiveOperationException {
+        Constructor<ClassPathUtil> constructor = ClassPathUtil.class.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final ClassPathUtil classPathUtil = constructor.newInstance();
+        Field classPathsField = ClassPathUtil.class.getDeclaredField("classPaths");
+        classPathsField.setAccessible(true);
+        Map<String, String> classPaths = (Map<String, String>) classPathsField.get(classPathUtil);
+        classPaths.clear();
+        classPaths.put(root.toString(), root.toString());
+        return classPathUtil;
     }
 }

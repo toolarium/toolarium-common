@@ -333,4 +333,22 @@ public class StackTraceTest {
         org.junit.jupiter.api.Assertions.assertFalse(StackTrace.matchesFilter("java.base/", barClassName, null));
         assertTrue(StackTrace.matchesFilter("java.base/", barClassName, "java.base"));
     }
+
+
+    /**
+     * A very large trace size returns all frames, like a trace size of -1
+     */
+    @Test
+    public void testLargeTraceSize() {
+        final int size = StackTrace.getStackTraceElements(-1).length;
+        assertEquals(size, StackTrace.getStackTraceElements(Integer.MAX_VALUE).length);
+        assertEquals(StackTrace.getStackTraceElements(0, -1).length, StackTrace.getStackTraceElements(0, Integer.MAX_VALUE).length);
+        assertEquals(StackTrace.getStackTraceElements(2, -1).length, StackTrace.getStackTraceElements(2, Integer.MAX_VALUE - 1).length);
+        assertEquals(1, StackTrace.getStackTraceElements(1).length);
+
+        List<String> result = new ArrayList<String>();
+        StackTrace.processStackTrace(result::add, Integer.MAX_VALUE);
+        assertEquals(1, result.size());
+        assertTrue(result.get(0).contains(StackTraceTest.class.getName()), result.get(0));
+    }
 }

@@ -643,9 +643,10 @@ public class SemanticVersion extends AbstractVersion<SemanticVersion> implements
      * Get the next major version
      *
      * @return the next major version
+     * @throws IllegalArgumentException if the major number exceeds the maximum
      */
     public SemanticVersion nextMajor() {
-        return with(this.major + 1, 0, 0, false, false);
+        return with(incrementNumber(this.major, 1), 0, 0, false, false);
     }
 
     
@@ -654,9 +655,10 @@ public class SemanticVersion extends AbstractVersion<SemanticVersion> implements
      * e.g. "1" gives "1.1.0" and "1.2" gives "1.3.0".
      *
      * @return the next minor version
+     * @throws IllegalArgumentException if the minor number exceeds the maximum
      */
     public SemanticVersion nextMinor() {
-        return create(getType(), getMajor(), toNumber(getMinor()) + 1, 0, null, null);
+        return create(getType(), getMajor(), incrementNumber(toNumber(getMinor()), 1), 0, null, null);
     }
 
 
@@ -665,9 +667,10 @@ public class SemanticVersion extends AbstractVersion<SemanticVersion> implements
      * e.g. "1" gives "1.0.1" and "1.2" gives "1.2.1".
      *
      * @return the next patch version
+     * @throws IllegalArgumentException if the patch number exceeds the maximum
      */
     public SemanticVersion nextPatch() {
-        return create(getType(), getMajor(), toNumber(getMinor()), toNumber(getPatch()) + 1, null, null);
+        return create(getType(), getMajor(), toNumber(getMinor()), incrementNumber(toNumber(getPatch()), 1), null, null);
     }
 
     
@@ -1410,17 +1413,33 @@ public class SemanticVersion extends AbstractVersion<SemanticVersion> implements
      * @param minorInc the minor increment
      * @param patchInc the patch increment
      * @return the version
+     * @throws IllegalArgumentException if a number exceeds the maximum
      */
     protected SemanticVersion withIncrement(int majorInc, int minorInc, int patchInc) {
         Integer minor = getMinor();
         if (minor != null) {
-            minor += minorInc;
+            minor = incrementNumber(minor, minorInc);
         }
         Integer patch = getPatch();
         if (patch != null) {
-            patch += patchInc;
+            patch = incrementNumber(patch, patchInc);
         }
-        return with(getMajor() + majorInc, minor, patch, true, true);
+        return with(incrementNumber(getMajor(), majorInc), minor, patch, true, true);
+    }
+
+
+    /**
+     * Increment a version number
+     *
+     * @param number the number
+     * @param increment the increment
+     * @return the incremented number
+     * @throws IllegalArgumentException if the incremented number exceeds the maximum
+     */
+    private int incrementNumber(int number, int increment) {
+        final long result = (long) number + increment;
+        throwInvalidVersion(result > Integer.MAX_VALUE, "version number overflow");
+        return (int) result;
     }
 
 

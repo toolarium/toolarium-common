@@ -8,6 +8,8 @@ package com.github.toolarium.common.security.impl;
 import com.github.toolarium.common.security.ISecuredSecretValue;
 import com.github.toolarium.common.security.SecureSecret;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 
@@ -21,6 +23,8 @@ import java.util.function.Function;
  *
  * <p>Setting a secret and destroying it are atomic. Once destroyed (by {@link #close()}, {@link #destroy()},
  * {@code setValue(null)} or by destroying the current {@link SecureSecret}), no new secret can be set.
+ * Replacing the secret does not affect concurrent calls of {@link #use(Function)} and {@link #useChars(Function)}:
+ * they get either the previous or the new secret.
  *
  * <h2>Preferred usage</h2>
  * <pre>{@code
@@ -100,11 +104,7 @@ public class SecuredSecretValue extends SecuredValue<SecureSecret> implements IS
     @Override
     public <R> R use(Function<byte[], R> fn) {
         Objects.requireNonNull(fn, "fn must not be null");
-        SecureSecret s = getValue();
-        if (s == null) {
-            throw new IllegalStateException(DESTROYED_MESSAGE);
-        }
-        return s.use(fn);
+        return access(fn, SecureSecret::use);
     }
 
 
@@ -121,11 +121,7 @@ public class SecuredSecretValue extends SecuredValue<SecureSecret> implements IS
     @Override
     public <R> R useChars(Function<char[], R> fn) {
         Objects.requireNonNull(fn, "fn must not be null");
-        SecureSecret s = getValue();
-        if (s == null) {
-            throw new IllegalStateException(DESTROYED_MESSAGE);
-        }
-        return s.useChars(fn);
+        return access(fn, SecureSecret::useChars);
     }
 
 
@@ -146,8 +142,11 @@ public class SecuredSecretValue extends SecuredValue<SecureSecret> implements IS
             return this;
         }
 
-        destroyPreviousSecret(value);
-        return super.setValue(value);
+        // publish the new secret first, so that a concurrent reader always finds a usable one
+        final SecureSecret previous = getValue();
+        super.setValue(value);
+        destroyPreviousSecret(previous, value);
+        return this;
     }
 
 
@@ -169,8 +168,11 @@ public class SecuredSecretValue extends SecuredValue<SecureSecret> implements IS
             return this;
         }
 
-        destroyPreviousSecret(value);
-        return super.setValue(value, securedValue);
+        // publish the new secret first, so that a concurrent reader always finds a usable one
+        final SecureSecret previous = getValue();
+        super.setValue(value, securedValue);
+        destroyPreviousSecret(previous, value);
+        return this;
     }
 
 
@@ -192,11 +194,15 @@ public class SecuredSecretValue extends SecuredValue<SecureSecret> implements IS
      */
     @Override
     public boolean isDestroyed() {
-        if (super.isDestroyed()) {
-            return true;
-        }
         SecureSecret s = getValue();
-        return s == null || s.isDestroyed();
+        while (!super.isDestroyed() && s != null && s.isDestroyed()) {
+            SecureSecret latest = getValue();
+            if (latest == s) {
+                return true;
+            }
+            s = latest; // the secret was replaced in the meantime: check the new one
+        }
+        return super.isDestroyed() || s == null;
     }
 
 
@@ -209,6 +215,42 @@ public class SecuredSecretValue extends SecuredValue<SecureSecret> implements IS
     public void close() {
         destroy();
     }
+
+
+    /**
+     * Passes a temporary copy of the current secret to the given function. If the secret was replaced by a new one
+     * before it could be copied, the new secret is used. The function is called at most once.
+     *
+     * @param <A> the type of the temporary copy
+     * @param <R> the return type of {@code fn}
+     * @param fn the function to receive the temporary copy
+     * @param accessor the access to the secret
+     * @return the value returned by {@code fn}
+     * @throws IllegalStateException if this secret has already been destroyed
+     */
+    private <A, R> R access(Function<A, R> fn, BiFunction<SecureSecret, Function<A, R>, R> accessor) {
+        final AtomicBoolean called = new AtomicBoolean();
+        final Function<A, R> trackedFunction = copy -> {
+            called.set(true);
+            return fn.apply(copy);
+        };
+
+        SecureSecret s = getValue();
+        while (s != null) {
+            try {
+                return accessor.apply(s, trackedFunction);
+            } catch (IllegalStateException e) {
+                SecureSecret latest = getValue();
+                if (called.get() || latest == s) {
+                    throw e; // thrown by the function itself or the secret is really destroyed
+                }
+                s = latest;
+            }
+        }
+
+        throw new IllegalStateException(DESTROYED_MESSAGE);
+    }
+
 
     /**
      * Ensures that this value has not been closed or destroyed: a destroyed value must not hold a live secret again.
@@ -225,12 +267,12 @@ public class SecuredSecretValue extends SecuredValue<SecureSecret> implements IS
 
 
     /**
-     * Destroys the current secret in case it is replaced by another one.
+     * Destroys the previous secret in case it was replaced by another one.
      *
+     * @param previous the previous secret, null while this value is constructed
      * @param newValue the new secret
      */
-    private void destroyPreviousSecret(SecureSecret newValue) {
-        SecureSecret previous = getValue();
+    private void destroyPreviousSecret(SecureSecret previous, SecureSecret newValue) {
         if (previous != null && previous != newValue && !previous.isDestroyed()) {
             previous.destroy();
         }

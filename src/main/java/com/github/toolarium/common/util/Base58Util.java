@@ -18,13 +18,26 @@ import java.util.Arrays;
  * <p>The alphabet is <code>123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz</code> (bitcoin order).
  * It is used as example for short urls and bitcoin addresses.</p>
  *
+ * <p>The runtime of the encoding and decoding grows quadratically with the length of the input: base58 is made for short
+ * values like keys, hashes and ids. The length is not limited; limit the length of untrusted input before it is passed to
+ * this class.</p>
+ *
  * @author patrick
  */
 public final class Base58Util {
     private static final char[] ENCODING_MAP = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".toCharArray();
     private static final int[] DECODING_MAP = createDecodingMap();
-    private static final int BASE_256 = 256;
     private static final int BASE_58 = 58;
+
+    /** The number of base58 digits which are processed by one division step */
+    private static final int DIGITS_PER_STEP = 5;
+
+    /** 58^5, the value range of the base58 digits of one division step */
+    private static final long STEP_BASE = 656356768L;
+
+    /** The number of bytes which are processed by one division step */
+    private static final int BYTES_PER_STEP = 4;
+    private static final long INT_MASK = 0xFFFFFFFFL;
     private static final int CHECKSUM_LENGTH = 4;
     private static final int VERSION_LENGTH = 1;
     private static final int MAX_VERSION = 255;
@@ -59,7 +72,7 @@ public final class Base58Util {
 
 
     /**
-     * Encode the given bytes as base58 string.
+     * Encode the given bytes as base58 string. The runtime grows quadratically with the length of the data.
      *
      * @param data the data to encode
      * @return the base58 encoded string, <code>null</code> if the data is <code>null</code> and an empty string if the data is empty
@@ -73,26 +86,42 @@ public final class Base58Util {
             return "";
         }
 
-        // make a copy of the input since it is modified
-        final byte[] input = Arrays.copyOf(data, data.length);
-
         // count leading zeros
         int zeroCount = 0;
-        while (zeroCount < input.length && input[zeroCount] == 0) {
+        while (zeroCount < data.length && data[zeroCount] == 0) {
             ++zeroCount;
         }
 
-        final char[] temp = new char[input.length * 2];
+        // the number in base 2^32, most significant part first
+        final int length = data.length - zeroCount;
+        final int[] number = new int[(length + BYTES_PER_STEP - 1) / BYTES_PER_STEP];
+        for (int i = 0; i < length; i++) {
+            final int part = number.length - 1 - i / BYTES_PER_STEP;
+            number[part] |= (data[data.length - 1 - i] & BYTE_MASK) << (Byte.SIZE * (i % BYTES_PER_STEP));
+        }
+
+        // a byte needs less than 1.5 base58 digits, the last step can add some leading zeros
+        final char[] temp = new char[zeroCount + length + length / 2 + 2 * DIGITS_PER_STEP];
         int j = temp.length;
 
-        int startAt = zeroCount;
-        while (startAt < input.length) {
-            final int mod = divmod(input, startAt, BASE_256, BASE_58);
-            if (input[startAt] == 0) {
-                ++startAt;
+        int startAt = skipZeros(number, 0);
+        while (startAt < number.length) {
+            // divide the number by 58^5, the remainder contains the next 5 digits
+            long remainder = 0;
+            for (int i = startAt; i < number.length; i++) {
+                final long value = (remainder << Integer.SIZE) | (number[i] & INT_MASK);
+                final long quotient = value / STEP_BASE;
+                number[i] = (int) quotient;
+                remainder = value - quotient * STEP_BASE;
             }
 
-            temp[--j] = ENCODING_MAP[mod];
+            int digits = (int) remainder;
+            for (int i = 0; i < DIGITS_PER_STEP; i++) {
+                temp[--j] = ENCODING_MAP[digits % BASE_58];
+                digits /= BASE_58;
+            }
+
+            startAt = skipZeros(number, startAt);
         }
 
         // strip extra leading '1' if any
@@ -110,7 +139,8 @@ public final class Base58Util {
 
 
     /**
-     * Decode the given base58 string.
+     * Decode the given base58 string. The runtime grows quadratically with the length of the data, limit the length of
+     * untrusted input.
      *
      * @param data the base58 encoded string
      * @return the decoded bytes, <code>null</code> if the data is <code>null</code> and an empty array if the data is empty
@@ -148,17 +178,33 @@ public final class Base58Util {
             ++zeroCount;
         }
 
-        final byte[] temp = new byte[data.length()];
+        // the number in base 58^5, most significant part first
+        final int length = input58.length - zeroCount;
+        final int[] number = new int[(length + DIGITS_PER_STEP - 1) / DIGITS_PER_STEP];
+        for (int i = 0; i < length; i++) {
+            final int part = (i + number.length * DIGITS_PER_STEP - length) / DIGITS_PER_STEP;
+            number[part] = number[part] * BASE_58 + input58[zeroCount + i];
+        }
+
+        // the last step can add some leading zeros
+        final byte[] temp = new byte[data.length() + BYTES_PER_STEP];
         int j = temp.length;
 
-        int startAt = zeroCount;
-        while (startAt < input58.length) {
-            final int mod = divmod(input58, startAt, BASE_58, BASE_256);
-            if (input58[startAt] == 0) {
-                ++startAt;
+        int startAt = skipZeros(number, 0);
+        while (startAt < number.length) {
+            // divide the number by 2^32, the remainder contains the next 4 bytes
+            long remainder = 0;
+            for (int i = startAt; i < number.length; i++) {
+                final long value = remainder * STEP_BASE + number[i];
+                number[i] = (int) (value >>> Integer.SIZE);
+                remainder = value & INT_MASK;
             }
 
-            temp[--j] = (byte) mod;
+            for (int i = 0; i < BYTES_PER_STEP; i++) {
+                temp[--j] = (byte) (remainder >>> (Byte.SIZE * i));
+            }
+
+            startAt = skipZeros(number, startAt);
         }
 
         // do not add extra leading zeros, move j to first non zero byte
@@ -230,7 +276,8 @@ public final class Base58Util {
 
     /**
      * Decode the given base58 string which contains a version and a checksum. The checksum is verified;
-     * the version and the checksum are removed from the returned payload.
+     * the version and the checksum are removed from the returned payload. The runtime grows quadratically with the length
+     * of the data (also if the checksum does not match), limit the length of untrusted input.
      *
      * @param data the base58 encoded string, including version and checksum
      * @return the payload, <code>null</code> if the data is <code>null</code>
@@ -274,26 +321,19 @@ public final class Base58Util {
 
 
     /**
-     * Divides a number, represented as an array of bytes each containing a single digit in the specified base,
-     * by the given divisor. The given number is modified in-place to contain the quotient, and the return value
-     * is the remainder.
+     * Skip the leading zeros of a number.
      *
-     * @param number the number to divide
-     * @param firstDigit the index within the array of the first non-zero digit (used to skip the leading zeros)
-     * @param base the base in which the number's digits are represented (up to 256)
-     * @param divisor the number to divide by (up to 256)
-     * @return the remainder of the division operation
+     * @param number the number, most significant part first
+     * @param startAt the index to start
+     * @return the index of the first part which is not zero or the length of the number if there is none
      */
-    private static int divmod(byte[] number, int firstDigit, int base, int divisor) {
-        int remainder = 0;
-        for (int i = firstDigit; i < number.length; i++) {
-            final int digit = number[i] & BYTE_MASK;
-            final int temp = remainder * base + digit;
-            number[i] = (byte) (temp / divisor);
-            remainder = temp % divisor;
+    private static int skipZeros(int[] number, int startAt) {
+        int result = startAt;
+        while (result < number.length && number[result] == 0) {
+            ++result;
         }
 
-        return remainder;
+        return result;
     }
 
 

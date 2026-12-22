@@ -770,8 +770,19 @@ public final class StringUtil {
      * @return the Levenshtein distance
      */
     public int levenshteinDistance(String str1, String str2, boolean ignoreCase) {
-        final int[] source = toCodePoints(str1);
-        final int[] target = toCodePoints(str2);
+        return levenshteinDistance(toCodePoints(str1), toCodePoints(str2), ignoreCase);
+    }
+
+
+    /**
+     * Calculate the Levenshtein distance between two strings, given as code points.
+     *
+     * @param source the code points of the first string
+     * @param target the code points of the second string
+     * @param ignoreCase true to ignore the case, the same way as {@link String#CASE_INSENSITIVE_ORDER}
+     * @return the Levenshtein distance
+     */
+    private int levenshteinDistance(int[] source, int[] target, boolean ignoreCase) {
         if (source.length == 0) {
             return target.length;
         }
@@ -825,10 +836,12 @@ public final class StringUtil {
             return result;
         }
 
+        final int[] source = toCodePoints(input);
         final List<Map.Entry<String, Integer>> matches = new ArrayList<>();
         for (String candidate : candidates) {
-            if (candidate != null) {
-                final int distance = levenshteinDistance(input, candidate, ignoreCase);
+            // the distance is at least the difference of the lengths: skip the expensive calculation if this is already too much
+            if (candidate != null && Math.abs(source.length - candidate.codePointCount(0, candidate.length())) <= maxDistance) {
+                final int distance = levenshteinDistance(source, toCodePoints(candidate), ignoreCase);
                 if (distance <= maxDistance) {
                     matches.add(new AbstractMap.SimpleImmutableEntry<>(candidate, distance));
                 }

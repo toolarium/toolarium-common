@@ -72,7 +72,7 @@ The security package provides two complementary tools for handling sensitive dat
 `SecuredValue<T>` wraps any value and shows a mask (default `"..."`) instead of the value in `toString()`
 and therefore in logs. The value itself is never returned by `toString()`, also without a mask. The real value
 is only accessible via `getValue()`. The value is not serialized. It implements `AutoCloseable` and `Destroyable`:
-`close()` / `destroy()` remove the value, a `char[]` or `byte[]` value is wiped.
+`close()` / `destroy()` remove the value, a `char[]` or `byte[]` value is wiped. Afterwards no new value can be set.
 
 ```java
 // via factory (recommended)
@@ -337,8 +337,11 @@ histogram.add(currentMemoryBytes);
 // Every 10 minutes: read percentiles, then reset for the next window
 long p50 = histogram.getValueAtQuantile(0.50);
 long[] p = histogram.getValuesAtQuantiles(0.90, 0.99, 0.999);
-histogram.clear(); // resets counts; the 208 KB stays allocated for reuse
+histogram.clear(); // resets the counts and releases the memory, it is allocated again on the next use
 ```
+
+Use `histogram.merge(other)` to add all values of another histogram, e.g. to combine the histograms of several
+threads. Both histograms must have the same range, otherwise an `IllegalArgumentException` is thrown.
 
 Thread-safe: concurrent reads (quantile queries) run in parallel; writes are exclusive (`ReadWriteLock`).
 
@@ -485,6 +488,7 @@ FileUtil fileUtil = FileUtil.getInstance();
 
 // Read / write (UTF-8 by default)
 String content = fileUtil.readFileContent(Path.of("config.txt"));
+String remote = fileUtil.readFileContent(url, 5000);  // timeout in ms, default 30 s
 fileUtil.writeFileContent(Path.of("out.txt"), "hello");
 
 // Search files whose content matches a regular expression
@@ -507,10 +511,11 @@ fileUtil.removeDirectory(Path.of("tmp"));       // symbolic links are removed, n
 `searchFiles` and `searchAndReplaceFiles`:
 - **`LinkFollowMode`** defines how symbolic links are handled: `NONE` (skipped), `WITHIN_ROOT` (followed only if the
   target is inside the root directory) or `ALL` (always followed, the default of the methods without a mode).
-- Files which can not be read or are larger than 2 GB are skipped with a warning; `searchAndReplaceFiles` also skips
+- Files which can not be read, are larger than 2 GB or do not fit into the memory are skipped with a warning; `searchAndReplaceFiles` also skips
   files which are not valid UTF-8, so they are never corrupted.
 - `searchAndReplaceFiles` writes a file in place (hard links, owner and permissions stay) and restores the original
-  content if writing fails, e.g. on a full disk.
+  content if writing fails, e.g. on a full disk. If also the restore fails, it stops with an `IOException` which
+  contains the file and the path of the backup.
 
 
 ---

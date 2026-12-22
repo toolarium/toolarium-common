@@ -5,6 +5,9 @@
  */
 package com.github.toolarium.common.datetime;
 
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.time.Instant;
 import java.util.Objects;
@@ -207,5 +210,26 @@ public final class ValidityRange implements Serializable {
     @Override
     public String toString() {
         return "[" + validFrom + ", " + validTill + ")";
+    }
+
+
+    /**
+     * Validate the range after deserialization. The configured maximum valid till is not applied: it is only used for
+     * new ranges.
+     *
+     * @param in the stream
+     * @throws IOException in case of a read error
+     * @throws InvalidObjectException in case of an invalid range
+     * @throws ClassNotFoundException in case a class can not be found
+     */
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+        if (validFrom == null || validTill == null) {
+            throw new InvalidObjectException("Invalid validity range, valid from and valid till must not be null!");
+        }
+
+        if (!validFrom.isBefore(validTill)) {
+            throw new InvalidObjectException("Invalid validity range, valid from " + validFrom + " is not before valid till " + validTill + "!");
+        }
     }
 }

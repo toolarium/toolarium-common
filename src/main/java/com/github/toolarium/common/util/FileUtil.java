@@ -5,15 +5,20 @@
  */
 package com.github.toolarium.common.util;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UnsupportedEncodingException;
+import java.net.JarURLConnection;
 import java.net.URL;
+import java.net.URLConnection;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
@@ -40,6 +45,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -64,11 +70,17 @@ public final class FileUtil {
     /** The backslash as string. */
     public static final String BACKSLASH_STR = "\\";
 
+    /** The default timeout in milliseconds to read from a url. */
+    public static final int DEFAULT_URL_TIMEOUT = 30000;
+
     /** The maximum size in bytes of a file which is read into memory by the search methods. */
     static final long MAX_FILE_SIZE = Integer.MAX_VALUE - 8L;
 
     private static final Logger LOG = LoggerFactory.getLogger(FileUtil.class);
     private static final String MESSAGE_SEPARATOR = ": ";
+    private static final String NOT_ENOUGH_MEMORY_MESSAGE = "The file does not fit into memory: ";
+    private static final int COPY_BUFFER_SIZE = 8192;
+    private static final long GARBAGE_COLLECTION_INTERVAL = 1_000_000_000L; // 1 second in nanoseconds
     private static final Pattern MULTIPLE_SLASHES = Pattern.compile("/{2,}");
     private static final String ARCHIVE_ENTRY_SEPARATOR = "!/";
     private static final String ARCHIVE_ENTRY_MARKER = "!";
@@ -79,6 +91,7 @@ public final class FileUtil {
     private static final String LOCALHOST = "localhost";
     private static final String[] ARCHIVE_EXTENSIONS = {".jar", ".zip", ".war", ".ear", ".jmod"};
     private final RegularExpressionUtil regexUtil = new RegularExpressionUtil();
+    private final AtomicLong lastGarbageCollection = new AtomicLong(System.nanoTime() - GARBAGE_COLLECTION_INTERVAL);
 
     
     /**
@@ -187,7 +200,7 @@ public final class FileUtil {
     
     /**
      * Get the root of a network path (UNC) with slashes, e.g. <code>//server/share/</code> of <code>//server/share/dir</code>.
-     * The server and the share name must not be empty.
+     * The server and the share name must not be empty and not be a <code>.</code> or <code>..</code> element.
      *
      * @param path the path with slashes
      * @return the root including a following slash or null if it is no network path
@@ -202,12 +215,32 @@ public final class FileUtil {
             return null;
         }
 
-        final int shareEnd = path.indexOf(SLASH, serverEnd + 1);
+        int shareEnd = path.indexOf(SLASH, serverEnd + 1);
+        String root;
         if (shareEnd < 0) {
-            return path;
+            shareEnd = path.length();
+            root = path;
+        } else {
+            root = path.substring(0, shareEnd + 1);
         }
 
-        return path.substring(0, shareEnd + 1);
+        if (isRelativeElement(path.substring(2, serverEnd)) || isRelativeElement(path.substring(serverEnd + 1, shareEnd))) {
+            // otherwise a relative element would be kept as part of the root
+            return null;
+        }
+
+        return root;
+    }
+
+
+    /**
+     * Check if a path element is the current (<code>.</code>) or the parent directory (<code>..</code>).
+     *
+     * @param pathElement the path element
+     * @return true if it is a relative element
+     */
+    private boolean isRelativeElement(String pathElement) {
+        return ".".equals(pathElement) || "..".equals(pathElement);
     }
 
 
@@ -340,7 +373,9 @@ public final class FileUtil {
         }
 
         // try again: a file which is still held open (e.g. an unclosed stream on Windows) may be released by the garbage collection
-        System.gc(); // CHECKSTYLE IGNORE THIS LINE
+        if (File.separatorChar == BACKSLASH && acquireGarbageCollection(System.nanoTime())) {
+            System.gc(); // CHECKSTYLE IGNORE THIS LINE
+        }
 
         try {
             Thread.sleep(100L);
@@ -349,6 +384,19 @@ public final class FileUtil {
         }
 
         return file.delete();
+    }
+
+
+    /**
+     * Checks if a garbage collection may be started to release files. It stops the whole JVM, therefore it is only started
+     * once in {@link #GARBAGE_COLLECTION_INTERVAL}, also if many files can not be removed.
+     *
+     * @param now the current time as {@link System#nanoTime()}
+     * @return true if the caller has to start the garbage collection
+     */
+    boolean acquireGarbageCollection(long now) {
+        final long last = lastGarbageCollection.get();
+        return now - last >= GARBAGE_COLLECTION_INTERVAL && lastGarbageCollection.compareAndSet(last, now);
     }
 
 
@@ -612,8 +660,8 @@ public final class FileUtil {
         }
 
         try {
-            return URLDecoder.decode(path.replace("+", "%2B"), StandardCharsets.UTF_8);
-        } catch (IllegalArgumentException e) {
+            return URLDecoder.decode(path.replace("+", "%2B"), StandardCharsets.UTF_8.name());
+        } catch (IllegalArgumentException | UnsupportedEncodingException e) {
             return path;
         }
     }
@@ -678,21 +726,49 @@ public final class FileUtil {
 
     
     /**
-     * Read file content from a url (UTF-8)
+     * Read file content from a url (UTF-8) with the timeout {@link #DEFAULT_URL_TIMEOUT}, see {@link #readFileContent(URL, int)}.
      *
      * @param url the url
      * @return the content or null if the url is null
-     * @throws IOException In case of an IO error
+     * @throws IOException In case of an IO error or a timeout
      */
     public String readFileContent(URL url) throws IOException {
+        return readFileContent(url, DEFAULT_URL_TIMEOUT);
+    }
+
+
+    /**
+     * Read file content from a url (UTF-8). An archive which is read by a {@code jar:} url is not kept open.
+     * The timeout is the maximum time to connect and the maximum time to wait for further data, it does not limit the total
+     * time. It has no effect on an archive which is loaded from a server by a {@code jar:} url.
+     *
+     * @param url the url
+     * @param timeout the timeout in milliseconds, 0 to wait without limit
+     * @return the content or null if the url is null
+     * @throws IOException In case of an IO error, a {@link java.net.SocketTimeoutException} in case of a timeout
+     * @throws IllegalArgumentException if the timeout is negative
+     */
+    public String readFileContent(URL url, int timeout) throws IOException {
+        if (timeout < 0) {
+            throw new IllegalArgumentException("The timeout must not be negative: " + timeout);
+        }
+
         if (url == null) {
             return null;
         }
 
-        try (InputStream src = url.openStream()) {
+        final URLConnection connection = url.openConnection();
+        connection.setConnectTimeout(timeout);
+        connection.setReadTimeout(timeout);
+        if (connection instanceof JarURLConnection) {
+            // a cached archive would stay open after reading, e.g. it could not be deleted on Windows
+            connection.setUseCaches(false);
+        }
+
+        try (InputStream src = connection.getInputStream()) {
             ByteArrayOutputStream dest = new ByteArrayOutputStream();
             ChannelUtil.getInstance().channelCopy(src, dest);
-            return dest.toString(StandardCharsets.UTF_8);
+            return dest.toString(StandardCharsets.UTF_8.name());
         }
     }
 
@@ -756,6 +832,7 @@ public final class FileUtil {
      * @param searchContentPattern the search content pattern
      * @return the found files, files which can not be read or which are too large to be read into memory are skipped (logged as warning)
      * @throws IOException if an I/O error is thrown by a visitor method, e.g. a {@link NoSuchFileException} if the root directory does not exist
+     * @throws ClosedByInterruptException if the thread is interrupted, the search is not complete
      * @throws IllegalArgumentException if the search pattern is invalid
      */
     public List<Path> searchFiles(Path rootDir, String searchContentPattern) throws IOException {
@@ -773,6 +850,7 @@ public final class FileUtil {
      * @param searchContentPattern the search content pattern
      * @return the found files, files which can not be read or which are too large to be read into memory are skipped (logged as warning)
      * @throws IOException if an I/O error is thrown by a visitor method, e.g. a {@link NoSuchFileException} if the root directory does not exist
+     * @throws ClosedByInterruptException if the thread is interrupted, the search is not complete
      * @throws IllegalArgumentException if the search pattern is invalid
      */
     public List<Path> searchFiles(Path rootDir, String fileExtension, String searchContentPattern) throws IOException {
@@ -789,27 +867,43 @@ public final class FileUtil {
      * @param linkFollowMode defines how symbolic links (files and directories) are handled, null is handled as {@link LinkFollowMode#NONE}
      * @return the found files, files which can not be read or which are too large to be read into memory are skipped (logged as warning)
      * @throws IOException if an I/O error is thrown by a visitor method, e.g. a {@link NoSuchFileException} if the root directory does not exist
+     * @throws ClosedByInterruptException if the thread is interrupted, the search is not complete
      * @throws IllegalArgumentException if the search pattern is invalid
      */
     public List<Path> searchFiles(Path rootDir, String fileExtension, String searchContentPattern, LinkFollowMode linkFollowMode) throws IOException {
         List<Path> foundFiles = new ArrayList<Path>();
         Pattern pattern = regexUtil.compile(searchContentPattern);
-        walkFiles(rootDir, linkFollowMode, (file, target) -> {
-            if (fileExtension == null || fileExtension.isEmpty() || file.getFileName().toString().endsWith(fileExtension)) {
-                final byte[] bytes = readFileNoFollow(target);
-                if (bytes == null) {
-                    // file is too large, already logged
-                    return;
-                }
-
-                final String content = new String(bytes, StandardCharsets.UTF_8);
-                if (pattern.matcher(content).find()) {
-                    foundFiles.add(file);
-                }
+        walkFiles(rootDir, fileExtension, linkFollowMode, (file, target) -> {
+            if (containsPattern(target, pattern)) {
+                foundFiles.add(file);
             }
         });
 
         return foundFiles;
+    }
+
+
+    /**
+     * Check if the content of a file contains the pattern.
+     *
+     * @param file the file to read
+     * @param pattern the search content pattern
+     * @return true if the pattern is found; false if not or if the file is too large (already logged)
+     * @throws IOException In case of an IO error or if the file does not fit into memory
+     */
+    private boolean containsPattern(Path file, Pattern pattern) throws IOException {
+        try {
+            final byte[] bytes = readFileNoFollow(file);
+            if (bytes == null) {
+                // file is too large, already logged
+                return false;
+            }
+
+            final String content = new String(bytes, StandardCharsets.UTF_8);
+            return pattern.matcher(content).find();
+        } catch (OutOfMemoryError e) {
+            throw new IOException(NOT_ENOUGH_MEMORY_MESSAGE + e.getMessage(), e);
+        }
     }
 
 
@@ -825,12 +919,16 @@ public final class FileUtil {
      * original content is copied to a backup file in the temporary directory of the system ({@code java.io.tmpdir}),
      * which is used to restore the original content in case of a write error and removed afterwards. Files which are
      * too large to be read into memory are skipped.
+     * If a file can neither be written nor restored, it is damaged: the call stops with an {@link IOException} which names
+     * the file and its kept backup file. The files which were changed before stay changed.
      *
      * @param rootDir the root path
      * @param searchContentPattern the search content pattern (regular expression)
      * @param replacement the literal replacement
      * @return the changed files, files which can not be read or written or which are too large are skipped (logged as warning)
-     * @throws IOException if an I/O error is thrown by a visitor method, e.g. a {@link NoSuchFileException} if the root directory does not exist
+     * @throws IOException if an I/O error is thrown by a visitor method, e.g. a {@link NoSuchFileException} if the root directory does not exist,
+     *         or if a file is damaged because it could neither be written nor restored
+     * @throws ClosedByInterruptException if the thread is interrupted, the search is not complete
      * @throws IllegalArgumentException if the search pattern is invalid
      */
     public List<Path> searchAndReplaceFiles(Path rootDir, String searchContentPattern, String replacement) throws IOException {
@@ -848,35 +946,27 @@ public final class FileUtil {
      * original content is copied to a backup file in the temporary directory of the system ({@code java.io.tmpdir}),
      * which is used to restore the original content in case of a write error and removed afterwards. Files which are
      * too large to be read into memory are skipped.
+     * If a file can neither be written nor restored, it is damaged: the call stops with an {@link IOException} which names
+     * the file and its kept backup file. The files which were changed before stay changed.
      *
      * @param rootDir the root path
      * @param searchContentPattern the search content pattern (regular expression)
      * @param replacement the literal replacement
      * @param linkFollowMode defines how symbolic links (files and directories) are handled, null is handled as {@link LinkFollowMode#NONE}
      * @return the changed files, files which can not be read or written or which are too large are skipped (logged as warning)
-     * @throws IOException if an I/O error is thrown by a visitor method, e.g. a {@link NoSuchFileException} if the root directory does not exist
+     * @throws IOException if an I/O error is thrown by a visitor method, e.g. a {@link NoSuchFileException} if the root directory does not exist,
+     *         or if a file is damaged because it could neither be written nor restored
+     * @throws ClosedByInterruptException if the thread is interrupted, the search is not complete
      * @throws IllegalArgumentException if the search pattern is invalid
      */
     public List<Path> searchAndReplaceFiles(Path rootDir, String searchContentPattern, String replacement, LinkFollowMode linkFollowMode) throws IOException {
         List<Path> changedFiles = new ArrayList<Path>();
         Pattern pattern = regexUtil.compile(searchContentPattern);
         final String quotedReplacement = Matcher.quoteReplacement(replacement);
-        walkFiles(rootDir, linkFollowMode, (file, target) -> {
-            final byte[] bytes = readFileNoFollow(target);
-            if (bytes == null) {
-                // file is too large, already logged
-                return;
-            }
-
-            final String content = decodeStrict(bytes, StandardCharsets.UTF_8);
-            if (content == null) {
-                // not a valid UTF-8 file: skip it to avoid corrupting it
-                return;
-            }
-
-            final String updatedContent = pattern.matcher(content).replaceAll(quotedReplacement);
-            if (!content.equals(updatedContent)) {
-                replaceFileContent(target, updatedContent.getBytes(StandardCharsets.UTF_8));
+        walkFiles(rootDir, null, linkFollowMode, (file, target) -> {
+            final byte[] updatedContent = createUpdatedContent(target, pattern, quotedReplacement);
+            if (updatedContent != null) {
+                replaceFileContent(target, updatedContent);
                 changedFiles.add(file);
             }
         });
@@ -886,14 +976,52 @@ public final class FileUtil {
 
 
     /**
+     * Read a file and replace all matches of the pattern in memory, the file itself is not changed.
+     *
+     * @param file the file to read
+     * @param pattern the search content pattern
+     * @param quotedReplacement the quoted replacement
+     * @return the new content or null if there is nothing to change, the file is not valid UTF-8 or too large (already logged)
+     * @throws IOException In case of an IO error or if the file does not fit into memory
+     */
+    private byte[] createUpdatedContent(Path file, Pattern pattern, String quotedReplacement) throws IOException {
+        try {
+            final byte[] bytes = readFileNoFollow(file);
+            if (bytes == null) {
+                // file is too large, already logged
+                return null;
+            }
+
+            final String content = decodeStrict(bytes, StandardCharsets.UTF_8);
+            if (content == null) {
+                // not a valid UTF-8 file: skip it to avoid corrupting it
+                return null;
+            }
+
+            final String updatedContent = pattern.matcher(content).replaceAll(quotedReplacement);
+            if (content.equals(updatedContent)) {
+                return null;
+            }
+
+            return updatedContent.getBytes(StandardCharsets.UTF_8);
+        } catch (OutOfMemoryError e) {
+            throw new IOException(NOT_ENOUGH_MEMORY_MESSAGE + e.getMessage(), e);
+        }
+    }
+
+
+    /**
      * Walk through all regular files of a directory tree. Files which can not be read or written are skipped (logged as warning).
+     * Every real directory is walked only once, also if several links point to it. A damaged file stops the walk.
      *
      * @param rootDir the root path
+     * @param fileExtension the file extension of the files to process or null for all files
      * @param linkFollowMode defines how symbolic links are handled, null is handled as {@link LinkFollowMode#NONE}
      * @param fileProcessor the processor of the files
      * @throws IOException if an I/O error is thrown by a visitor method, e.g. a {@link NoSuchFileException} if the root directory does not exist
+     * @throws DamagedFileException if a file could neither be written nor restored
      */
-    private void walkFiles(Path rootDir, LinkFollowMode linkFollowMode, FileProcessor fileProcessor) throws IOException {
+    private void walkFiles(Path rootDir, String fileExtension, LinkFollowMode linkFollowMode, FileProcessor fileProcessor) throws IOException {
         LinkFollowMode mode = LinkFollowMode.NONE;
         if (linkFollowMode != null) {
             mode = linkFollowMode;
@@ -904,146 +1032,8 @@ public final class FileUtil {
             options.add(FileVisitOption.FOLLOW_LINKS);
         }
 
-        final LinkFollowMode currentMode = mode;
-        Files.walkFileTree(rootDir, options, Integer.MAX_VALUE, new SimpleFileVisitor<Path>() {
-            private Path realRootDir;
-
-            // real paths of the visited directories (link and junction detection) and of the processed files (process once)
-            private final Deque<Path> realDirectories = new ArrayDeque<Path>();
-            private final Set<Path> processedFiles = new HashSet<Path>();
-
-            /**
-             * @see java.nio.file.SimpleFileVisitor#preVisitDirectory(java.lang.Object, java.nio.file.attribute.BasicFileAttributes)
-             */
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                final Path realDir = toRealPathOrSkip(dir);
-                if (realDir == null || (isLinkedDirectory(dir, realDir, realDirectories.peek())
-                        && (currentMode == LinkFollowMode.NONE || (currentMode == LinkFollowMode.WITHIN_ROOT && !isInsideRoot(dir))))) {
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Skip directory " + dir + " (link follow mode " + currentMode + ")");
-                    }
-
-                    return FileVisitResult.SKIP_SUBTREE;
-                }
-
-                realDirectories.push(realDir);
-                return FileVisitResult.CONTINUE;
-            }
-
-            /**
-             * @see java.nio.file.SimpleFileVisitor#postVisitDirectory(java.lang.Object, java.io.IOException)
-             */
-            @Override
-            public FileVisitResult postVisitDirectory(Path dir, IOException e) throws IOException {
-                realDirectories.poll();
-                if (e != null) {
-                    throw e;
-                }
-
-                return FileVisitResult.CONTINUE;
-            }
-
-            /**
-             * @see java.nio.file.SimpleFileVisitor#visitFile(java.lang.Object, java.nio.file.attribute.BasicFileAttributes)
-             */
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                try {
-                    final Path target = resolveFile(file, attrs);
-                    if (target != null && processedFiles.add(toRealFile(file, target, realDirectories.peek()))) {
-                        fileProcessor.process(file, target);
-                    }
-                } catch (IOException e) {
-                    return skipFile(file, e);
-                }
-
-                return FileVisitResult.CONTINUE;
-            }
-
-            /**
-             * @see java.nio.file.SimpleFileVisitor#visitFileFailed(java.lang.Object, java.io.IOException)
-             */
-            @Override
-            public FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
-                if (file.equals(rootDir)) { // a missing or unreadable root directory is an error of the caller
-                    throw e;
-                }
-                if (e instanceof NoSuchFileException) {
-                    // the file vanished during the walk (e.g. deleted by another process), nothing to do
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Skip vanished file " + file + MESSAGE_SEPARATOR + e.getMessage(), e);
-                    }
-
-                    return FileVisitResult.CONTINUE;
-                }
-
-                return skipFile(file, e);
-            }
-
-            /**
-             * Resolve the file to process: a regular file is processed itself, a followed symbolic link is resolved to its target.
-             *
-             * @param file the file
-             * @param attrs the attributes of the file
-             * @return the file to process or null if the file is skipped
-             * @throws IOException In case the link target can not be resolved
-             */
-            private Path resolveFile(Path file, BasicFileAttributes attrs) throws IOException {
-                if (!attrs.isSymbolicLink() && !Files.isSymbolicLink(file)) {
-                    if (attrs.isRegularFile() && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-                        return file;
-                    }
-
-                    return null;
-                }
-
-                if (currentMode == LinkFollowMode.NONE) {
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Skip symbolic link " + file + ".");
-                    }
-
-                    return null;
-                }
-
-                final Path target = file.toRealPath();
-                if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
-                    // e.g. a linked directory which is not searched
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Skip symbolic link " + file + ", the target is not a regular file.");
-                    }
-
-                    return null;
-                }
-
-                if (currentMode == LinkFollowMode.WITHIN_ROOT && !isInsideRoot(target)) {
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Skip symbolic link " + file + ", the target is outside of " + rootDir + ".");
-                    }
-
-                    return null;
-                }
-
-                return target;
-            }
-
-            /**
-             * Check if the real path of a file is inside the root directory.
-             *
-             * @param file the file
-             * @return true if the file is inside the root directory
-             * @throws IOException In case the real path can not be resolved
-             */
-            private boolean isInsideRoot(Path file) throws IOException {
-                if (realRootDir == null) {
-                    realRootDir = rootDir.toRealPath();
-                }
-
-                return file.toRealPath().startsWith(realRootDir);
-            }
-        });
+        Files.walkFileTree(rootDir, options, Integer.MAX_VALUE, new FileWalker(rootDir, fileExtension, mode, fileProcessor));
     }
-
 
 
     /**
@@ -1112,12 +1102,15 @@ public final class FileUtil {
      */
     private byte[] readFileNoFollow(Path file) throws IOException {
         try (SeekableByteChannel channel = Files.newByteChannel(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
-            if (isFileTooLarge(file, channel.size())) {
+            final long size = channel.size();
+            if (isFileTooLarge(file, size)) {
                 return null;
             }
 
             try (InputStream inputStream = Channels.newInputStream(channel)) {
-                return inputStream.readAllBytes();
+                ByteArrayOutputStream content = new ByteArrayOutputStream((int) size);
+                copyStream(inputStream, content);
+                return content.toByteArray();
             }
         }
     }
@@ -1144,12 +1137,13 @@ public final class FileUtil {
      * Replace the content of a file in place, so that the file itself (hard links, owner, permissions) is kept.
      * Before, the original content is copied to a backup file in the temporary directory of the system. In case
      * of an error the original content is restored from the backup. The backup file is removed afterwards, only if
-     * the restore fails it is kept and its path is part of the exception.
+     * the restore fails it is kept and its path is part of the exception. A file which can not be opened is untouched.
      *
      * @param file the file
      * @param content the new content
      * @throws AccessDeniedException if the file is not writable
-     * @throws IOException In case of an IO error
+     * @throws DamagedFileException if the file could neither be written nor restored
+     * @throws IOException In case of an IO error, the file has its original content
      */
     private void replaceFileContent(Path file, byte[] content) throws IOException {
         if (!Files.isWritable(file)) {
@@ -1163,15 +1157,17 @@ public final class FileUtil {
         try {
             copyFileContent(file, backupFile);
 
-            try {
-                // the file is written without following links: a file which was replaced by a link in the meantime is not written
-                Files.write(file, content, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS);
-            } catch (IOException e) {
-                try {
-                    copyFileContent(backupFile, file);
-                } catch (IOException restoreException) {
-                    keepBackup = true;
-                    e.addSuppressed(new IOException("Could not restore " + file + ", the original content is kept in " + backupFile + MESSAGE_SEPARATOR + restoreException.getMessage(), restoreException));
+            boolean opened = false;
+
+            // the file is written without following links: a file which was replaced by a link in the meantime is not written
+            try (OutputStream outputStream = Files.newOutputStream(file, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS)) {
+                opened = true;
+                copyStream(new ByteArrayInputStream(content), outputStream);
+            } catch (IOException | RuntimeException | Error e) {
+                if (opened || !(e instanceof IOException)) {
+                    keepBackup = true; // until the file is restored, whatever happens
+                    restoreFileContent(file, backupFile, e);
+                    keepBackup = false;
                 }
 
                 throw e;
@@ -1179,6 +1175,43 @@ public final class FileUtil {
         } finally {
             if (!keepBackup) {
                 deleteBackupFile(backupFile);
+            }
+        }
+    }
+
+
+    /**
+     * Restore the original content of a file after a failed write. The interrupt flag of the thread is cleared while
+     * restoring, otherwise an interrupt could also stop the restore; it is set again afterwards.
+     *
+     * @param file the file to restore
+     * @param backupFile the backup file with the original content
+     * @param writeError the error of the failed write
+     * @throws DamagedFileException if the file could not be restored
+     */
+    private void restoreFileContent(Path file, Path backupFile, Throwable writeError) throws DamagedFileException {
+        boolean interrupted = Thread.interrupted();
+        try {
+            boolean restored = false;
+            while (!restored) {
+                try {
+                    copyFileContent(backupFile, file);
+                    restored = true;
+                } catch (ClosedByInterruptException e) {
+                    // interrupted during the restore (Java 8): clear the flag and try again
+                    Thread.interrupted();
+                    interrupted = true;
+                }
+            }
+        } catch (IOException | RuntimeException | Error restoreError) {
+            final DamagedFileException damagedFileException = new DamagedFileException("The file " + file
+                    + " is damaged, it could neither be written nor restored; the original content is kept in " + backupFile
+                    + MESSAGE_SEPARATOR + writeError.getMessage(), writeError);
+            damagedFileException.addSuppressed(restoreError);
+            throw damagedFileException;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }
@@ -1195,7 +1228,24 @@ public final class FileUtil {
     private void copyFileContent(Path source, Path target) throws IOException {
         try (InputStream inputStream = Files.newInputStream(source, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
              OutputStream outputStream = Files.newOutputStream(target, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS)) {
-            inputStream.transferTo(outputStream);
+            copyStream(inputStream, outputStream);
+        }
+    }
+
+
+    /**
+     * Copy all bytes of an input stream to an output stream, the streams are not closed.
+     *
+     * @param inputStream the input stream
+     * @param outputStream the output stream
+     * @throws IOException In case of an IO error
+     */
+    private void copyStream(InputStream inputStream, OutputStream outputStream) throws IOException {
+        byte[] buffer = new byte[COPY_BUFFER_SIZE];
+        int len = inputStream.read(buffer);
+        while (len >= 0) {
+            outputStream.write(buffer, 0, len);
+            len = inputStream.read(buffer);
         }
     }
 
@@ -1256,6 +1306,24 @@ public final class FileUtil {
 
 
     /**
+     * A file could neither be written nor restored. It stops the walk through a directory tree.
+     */
+    private static final class DamagedFileException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * Constructor
+         *
+         * @param message the message, which contains the damaged file and its backup file
+         * @param cause the error of the failed write
+         */
+        DamagedFileException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+
+    /**
      * Processes a file of a directory tree.
      */
     @FunctionalInterface
@@ -1269,5 +1337,185 @@ public final class FileUtil {
          * @throws IOException In case of an IO error
          */
         void process(Path file, Path target) throws IOException;
+    }
+
+
+    /**
+     * Walks through the regular files of a directory tree, see {@link FileUtil#walkFiles(Path, String, LinkFollowMode, FileProcessor)}.
+     */
+    private final class FileWalker extends SimpleFileVisitor<Path> {
+        private final Path rootDir;
+        private final String fileExtension;
+        private final LinkFollowMode currentMode;
+        private final FileProcessor fileProcessor;
+        private Path realRootDir;
+
+        // real paths of the visited directories (link and junction detection) and of the processed files (process once)
+        private final Deque<Path> realDirectories = new ArrayDeque<Path>();
+        private final Set<Path> visitedDirectories = new HashSet<Path>();
+        private final Set<Path> processedFiles = new HashSet<Path>();
+
+
+        /**
+         * Constructor for FileWalker
+         *
+         * @param rootDir the root path
+         * @param fileExtension the file extension of the files to process or null for all files
+         * @param currentMode defines how symbolic links are handled
+         * @param fileProcessor the processor of the files
+         */
+        FileWalker(Path rootDir, String fileExtension, LinkFollowMode currentMode, FileProcessor fileProcessor) {
+            this.rootDir = rootDir;
+            this.fileExtension = fileExtension;
+            this.currentMode = currentMode;
+            this.fileProcessor = fileProcessor;
+        }
+
+
+        /**
+         * @see java.nio.file.SimpleFileVisitor#preVisitDirectory(java.lang.Object, java.nio.file.attribute.BasicFileAttributes)
+         */
+        @Override
+        public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+            final Path realDir = toRealPathOrSkip(dir);
+            if (realDir == null || (isLinkedDirectory(dir, realDir, realDirectories.peek())
+                    && (currentMode == LinkFollowMode.NONE || (currentMode == LinkFollowMode.WITHIN_ROOT && !isInsideRoot(dir))))) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Skip directory " + dir + " (link follow mode " + currentMode + ")");
+                }
+
+                return FileVisitResult.SKIP_SUBTREE;
+            }
+
+            if (!visitedDirectories.add(realDir)) {
+                // already walked (or a parent which is still walked) by another path: all its files are processed only once
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Skip directory {}, it is already visited as {}", dir, realDir);
+                }
+
+                return FileVisitResult.SKIP_SUBTREE;
+            }
+
+            realDirectories.push(realDir);
+            return FileVisitResult.CONTINUE;
+        }
+
+        /**
+         * @see java.nio.file.SimpleFileVisitor#postVisitDirectory(java.lang.Object, java.io.IOException)
+         */
+        @Override
+        public FileVisitResult postVisitDirectory(Path dir, IOException e) throws IOException {
+            realDirectories.poll();
+            if (e != null) {
+                throw e;
+            }
+
+            return FileVisitResult.CONTINUE;
+        }
+
+        /**
+         * @see java.nio.file.SimpleFileVisitor#visitFile(java.lang.Object, java.nio.file.attribute.BasicFileAttributes)
+         */
+        @Override
+        public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+            // checked first: a link with another file extension must not mark its target as processed
+            if (fileExtension != null && !fileExtension.isEmpty() && !file.getFileName().toString().endsWith(fileExtension)) {
+                return FileVisitResult.CONTINUE;
+            }
+
+            try {
+                final Path target = resolveFile(file, attrs);
+                if (target != null && processedFiles.add(toRealFile(file, target, realDirectories.peek()))) {
+                    fileProcessor.process(file, target);
+                }
+            } catch (DamagedFileException | ClosedByInterruptException e) {
+                throw e; // never hide a damaged file or an incomplete result from the caller
+            } catch (IOException e) {
+                return skipFile(file, e);
+            }
+
+            return FileVisitResult.CONTINUE;
+        }
+
+        /**
+         * @see java.nio.file.SimpleFileVisitor#visitFileFailed(java.lang.Object, java.io.IOException)
+         */
+        @Override
+        public FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
+            if (file.equals(rootDir)) { // a missing or unreadable root directory is an error of the caller
+                throw e;
+            }
+            if (e instanceof NoSuchFileException) {
+                // the file vanished during the walk (e.g. deleted by another process), nothing to do
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Skip vanished file " + file + MESSAGE_SEPARATOR + e.getMessage(), e);
+                }
+
+                return FileVisitResult.CONTINUE;
+            }
+
+            return skipFile(file, e);
+        }
+
+        /**
+         * Resolve the file to process: a regular file is processed itself, a followed symbolic link is resolved to its target.
+         *
+         * @param file the file
+         * @param attrs the attributes of the file
+         * @return the file to process or null if the file is skipped
+         * @throws IOException In case the link target can not be resolved
+         */
+        private Path resolveFile(Path file, BasicFileAttributes attrs) throws IOException {
+            if (!attrs.isSymbolicLink() && !Files.isSymbolicLink(file)) {
+                if (attrs.isRegularFile() && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                    return file;
+                }
+
+                return null;
+            }
+
+            if (currentMode == LinkFollowMode.NONE) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Skip symbolic link " + file + ".");
+                }
+
+                return null;
+            }
+
+            final Path target = file.toRealPath();
+            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+                // e.g. a linked directory which is not searched
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Skip symbolic link " + file + ", the target is not a regular file.");
+                }
+
+                return null;
+            }
+
+            if (currentMode == LinkFollowMode.WITHIN_ROOT && !isInsideRoot(target)) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Skip symbolic link " + file + ", the target is outside of " + rootDir + ".");
+                }
+
+                return null;
+            }
+
+            return target;
+        }
+
+        /**
+         * Check if the real path of a file is inside the root directory.
+         *
+         * @param file the file
+         * @return true if the file is inside the root directory
+         * @throws IOException In case the real path can not be resolved
+         */
+        private boolean isInsideRoot(Path file) throws IOException {
+            if (realRootDir == null) {
+                realRootDir = rootDir.toRealPath();
+            }
+
+            return file.toRealPath().startsWith(realRootDir);
+        }
     }
 }

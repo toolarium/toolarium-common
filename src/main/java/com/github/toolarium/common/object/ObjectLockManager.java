@@ -16,7 +16,9 @@ import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.slf4j.Logger;
@@ -31,10 +33,13 @@ import org.slf4j.LoggerFactory;
 public class ObjectLockManager implements IObjectLockManager, Serializable {
     private static final long serialVersionUID = -5129430604369864926L;
     private static final Logger LOG = LoggerFactory.getLogger(ObjectLockManager.class);
-    private static final long CLEANUP_AFTER_UNLOCK_INTERVAL = 1000L;
+    private static final long CLEANUP_AFTER_UNLOCK_INTERVAL_NANOS = 1_000_000_000L;
+    private static final long MAX_UNLOCK_TIMEOUT_NANOS = Long.MAX_VALUE / 2; // about 146 years, keeps the comparisons overflow-safe
     private volatile Integer lockSize;
     private transient Map<Object, Long> lockMap;
-    private transient Map<Object, Long> unlockMap;
+    private transient Map<Object, UnlockedElement> unlockMap;
+    private transient TreeSet<UnlockedElement> unlockExpirations; // the entries of the unlock map, the next to expire first
+    private transient long unlockSequence;
     private final StatisticCounter lockStatistic;
     private final StatisticCounter unlockStatistic;
     private final StatisticCounter ignoreLockStatistic;
@@ -42,7 +47,7 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
     private volatile Long unlockTimeout;
     private transient volatile boolean isInitialized;
     private volatile boolean cleanupAfterUnlock;
-    private transient long lastCleanupAfterUnlock;
+    private transient Long lastCleanupAfterUnlock; // based on System.nanoTime, null if there was no cleanup yet
     private transient ReadWriteLock rwLock = new ReentrantReadWriteLock();
 
 
@@ -107,6 +112,7 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
             if (unlockTimeout == null && unlockMap != null) {
                 // without unlock timeout the entries are never checked or removed again
                 unlockMap.clear();
+                unlockExpirations.clear();
             }
         } finally {
             rwLock.writeLock().unlock();
@@ -117,17 +123,20 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
 
 
     /**
+     * If the given list or one of its elements throws an exception, no element is locked by this call and the
+     * exception is passed to the caller.
+     *
      * @see com.github.toolarium.common.object.IObjectLockManager#lock(java.util.List)
      */
     @Override
     public <L extends Serializable> List<L> lock(List<L> theObjectLockList) {
         rwLock.writeLock().lock();
+        final List<L> resultList = new ArrayList<L>();
+        boolean completed = false;
         try {
             if (!isInitialized) {
                 init();
             }
-
-            List<L> resultList = new ArrayList<L>();
 
             long unlockStatisticCounter = 0;
             long ignoreStatisticCounter = 0;
@@ -146,16 +155,17 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
                         continue; // null elements can not be locked, they are ignored
                     }
 
-                    Long unlockMapLockTimestamp = null;
+                    UnlockedElement unlockedElement = null;
                     if (unlockTimeout != null) {
-                        unlockMapLockTimestamp = unlockMap.get(lock); // check unlock cache
-                        if (unlockMapLockTimestamp != null && unlockMapLockTimestamp <= System.currentTimeMillis()) {
-                            unlockMapLockTimestamp = null;
+                        unlockedElement = unlockMap.get(lock); // check unlock cache
+                        if (unlockedElement != null && unlockedElement.isExpired(System.nanoTime())) {
                             unlockMap.remove(lock); // its too old
+                            unlockExpirations.remove(unlockedElement);
+                            unlockedElement = null;
                         }
                     }
 
-                    if (unlockMapLockTimestamp != null) { // hit found in unlock cache, ignore it
+                    if (unlockedElement != null) { // hit found in unlock cache, ignore it
                         unlockStatisticCounter++;
                         if (LOG.isDebugEnabled()) {
                             LOG.debug("Found key in blocked unlock list: " + lock);
@@ -167,8 +177,8 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
                         }
                     } else {
                         long timestamp = System.currentTimeMillis();
-                        lockMap.put(lock, timestamp);
                         resultList.add(lock);
+                        lockMap.put(lock, timestamp);
                         numberOfLockedElements++;
 
                         if (LOG.isDebugEnabled()) {
@@ -193,9 +203,16 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
             unlockStatistic.add(unlockStatisticCounter);
             ignoreLockStatistic.add(ignoreStatisticCounter);
             lockStatistic.add(resultList.size());
+            completed = true;
             return resultList;
         } finally {
-            rwLock.writeLock().unlock();
+            try {
+                if (!completed) {
+                    releaseLocks(resultList); // the caller does not get the list, nobody could unlock the elements
+                }
+            } finally {
+                rwLock.writeLock().unlock();
+            }
         }
     }
 
@@ -225,7 +242,7 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
                 Long timestamp = lockMap.remove(lock);
 
                 if (currentUnlockTimeout != null && timestamp != null) {
-                    unlockMap.put(lock, getUnlockExpiration(currentUnlockTimeout)); // set to unlock map cache
+                    addToUnlockMap(lock, currentUnlockTimeout); // set to unlock map cache
                     addedToUnlockMap = true;
 
                     if (LOG.isDebugEnabled()) {
@@ -235,8 +252,9 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
             }
 
             // cleanup at most once per second: lock checks the unlock timeout itself, the cleanup only frees memory
-            final long now = System.currentTimeMillis();
-            if (addedToUnlockMap && cleanupAfterUnlock && (now - lastCleanupAfterUnlock) >= CLEANUP_AFTER_UNLOCK_INTERVAL) {
+            final long now = System.nanoTime();
+            if (addedToUnlockMap && cleanupAfterUnlock
+                    && (lastCleanupAfterUnlock == null || (now - lastCleanupAfterUnlock) >= CLEANUP_AFTER_UNLOCK_INTERVAL_NANOS)) {
                 lastCleanupAfterUnlock = now;
                 cleanup();
             }
@@ -259,28 +277,21 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
 
     
     /**
-     * Cleanup too old unlock elements 
+     * Cleanup too old unlock elements. Only the expired elements are visited.
      */
     public void cleanup() {
-        // the read lock prevents a concurrent releaseResource; the map itself is a ConcurrentHashMap and
-        // supports concurrent removal (the write lock holder in unlock may also acquire the read lock)
-        rwLock.readLock().lock();
+        rwLock.writeLock().lock();
         try {
-            final Map<Object, Long> currentUnlockMap = unlockMap;
-            if (currentUnlockMap == null) {
+            if (unlockExpirations == null) {
                 return;
             }
 
-            long now = System.currentTimeMillis();
-            Iterator<Map.Entry<Object, Long>> it = currentUnlockMap.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<Object, Long> e = it.next();
-                if (now > e.getValue()) {
-                    it.remove();
-                }
+            final long now = System.nanoTime();
+            while (!unlockExpirations.isEmpty() && unlockExpirations.first().isExpired(now)) {
+                unlockMap.remove(unlockExpirations.pollFirst().element);
             }
         } finally {
-            rwLock.readLock().unlock();
+            rwLock.writeLock().unlock();
         }
     }
 
@@ -294,6 +305,7 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
         try {
             this.lockMap = null;
             this.unlockMap = null;
+            this.unlockExpirations = null;
             this.isInitialized = false;
         } finally {
             rwLock.writeLock().unlock();
@@ -352,7 +364,7 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
                 lockMapSize = currentLockMap.size();
             }
 
-            final Map<Object, Long> currentUnlockMap = unlockMap;
+            final Map<Object, UnlockedElement> currentUnlockMap = unlockMap;
             if (currentUnlockMap != null) {
                 unlockMapSize = currentUnlockMap.size();
             }
@@ -387,7 +399,8 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
         }
         
         if (unlockMap == null) {
-            this.unlockMap = new ConcurrentHashMap<Object, Long>();
+            this.unlockMap = new ConcurrentHashMap<Object, UnlockedElement>();
+            this.unlockExpirations = new TreeSet<UnlockedElement>();
         }
         
         this.isInitialized = true;
@@ -395,18 +408,39 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
 
 
     /**
-     * Calculates the expiration timestamp of an unlocked element. The result saturates at {@link Long#MAX_VALUE}
-     * instead of overflowing in case of a very large timeout.
+     * Releases the elements which were locked by a failed lock call. The caller must hold the write lock.
      *
-     * @param unlockTimeout the unlock timeout in milliseconds, not negative
-     * @return the expiration timestamp
+     * @param elements the elements to release
      */
-    private static long getUnlockExpiration(long unlockTimeout) {
-        long now = System.currentTimeMillis();
-        if (unlockTimeout > Long.MAX_VALUE - now) {
-            return Long.MAX_VALUE;
+    private void releaseLocks(List<?> elements) {
+        for (Object element : elements) {
+            try {
+                lockMap.remove(element);
+            } catch (RuntimeException e) {
+                // the original exception is passed to the caller, continue with the other elements
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Could not release the lock: {}", e.getMessage(), e);
+                }
+            }
         }
-        return now + unlockTimeout;
+    }
+
+
+    /**
+     * Adds an unlocked element to the unlock map, it can not be locked again until the timeout is expired. A very
+     * large timeout is limited to about 146 years. The caller must hold the write lock.
+     *
+     * @param element the unlocked element
+     * @param timeout the unlock timeout in milliseconds
+     */
+    private void addToUnlockMap(Object element, long timeout) {
+        final long timeoutNanos = Math.min(MAX_UNLOCK_TIMEOUT_NANOS, TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeout)));
+        final UnlockedElement unlockedElement = new UnlockedElement(element, System.nanoTime() + timeoutNanos, unlockSequence++);
+        final UnlockedElement previous = unlockMap.put(element, unlockedElement);
+        if (previous != null) {
+            unlockExpirations.remove(previous);
+        }
+        unlockExpirations.add(unlockedElement);
     }
 
 
@@ -440,5 +474,75 @@ public class ObjectLockManager implements IObjectLockManager, Serializable {
         isInitialized = false;
         lockMap = null;
         unlockMap = null;
+    }
+
+
+    /**
+     * Defines an unlocked element with its expiration, ordered by the expiration.
+     *
+     * @author patrick
+     */
+    private static final class UnlockedElement implements Comparable<UnlockedElement> {
+        private final Object element;
+        private final long expirationNanos;
+        private final long sequence;
+
+
+        /**
+         * Constructor for UnlockedElement
+         *
+         * @param element the element
+         * @param expirationNanos the expiration, based on {@link System#nanoTime()}
+         * @param sequence the unique sequence to distinguish elements with the same expiration
+         */
+        private UnlockedElement(Object element, long expirationNanos, long sequence) {
+            this.element = element;
+            this.expirationNanos = expirationNanos;
+            this.sequence = sequence;
+        }
+
+
+        /**
+         * Checks if the element is expired. The difference is compared, since {@link System#nanoTime()} may overflow.
+         *
+         * @param now the current value of {@link System#nanoTime()}
+         * @return true if it is expired
+         */
+        private boolean isExpired(long now) {
+            return expirationNanos - now <= 0;
+        }
+
+
+        /**
+         * @see java.lang.Comparable#compareTo(java.lang.Object)
+         */
+        @Override
+        public int compareTo(UnlockedElement other) {
+            final int result = Long.signum(expirationNanos - other.expirationNanos);
+            if (result != 0) {
+                return result;
+            }
+            return Long.compare(sequence, other.sequence);
+        }
+
+
+        /**
+         * @see java.lang.Object#hashCode()
+         */
+        @Override
+        public int hashCode() {
+            return Long.hashCode(sequence);
+        }
+
+
+        /**
+         * The sequence is unique, so an element is only equal to itself.
+         *
+         * @see java.lang.Object#equals(java.lang.Object)
+         */
+        @Override
+        public boolean equals(Object obj) {
+            return this == obj;
+        }
     }
 }

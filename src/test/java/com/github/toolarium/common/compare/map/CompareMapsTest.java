@@ -9,11 +9,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import com.github.toolarium.common.compare.map.impl.ValueDifference;
 import com.github.toolarium.common.util.MapUtil;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import org.junit.jupiter.api.Test;
 
 
@@ -243,5 +247,164 @@ public class CompareMapsTest {
         d = CompareMaps.getInstance().compare(right, left);
         assertEquals(1, d.entriesOnlyOnRight().size());
         assertEquals(Integer.valueOf(2), d.entriesOnlyOnRight().get(key2));
+    }
+
+
+    /**
+     * A key which is removed from the right map by another thread during the comparison is not reported as difference with
+     * a null value
+     */
+    @Test
+    public void concurrentRemove() {
+        Map<String, Integer> left = new LinkedHashMap<String, Integer>();
+        left.put(KEY_A, 1);
+        left.put(KEY_B, 2);
+        Map<String, Integer> right = new RemoveAfterLookupMap();
+        right.putAll(left);
+
+        IMapDifference<String, Integer> d = CompareMaps.getInstance().compare(left, right);
+        assertEquals(0, d.entriesDiffering().size());
+        assertEquals(left, d.entriesInCommon());
+        assertEquals(0, right.size());
+    }
+
+
+    /**
+     * A key which is added to the right map by another thread during the comparison is not reported on both sides or with
+     * a null value
+     */
+    @Test
+    public void concurrentAdd() {
+        Map<String, Integer> left = Collections.singletonMap(KEY_A, 1);
+        Map<String, Integer> right = new AddAfterLookupMap();
+        IMapDifference<String, Integer> d = CompareMaps.getInstance().compare(left, right);
+        assertEquals(1, right.size());
+        assertEquals(left, d.entriesOnlyOnLeft());
+        assertEquals(0, d.entriesOnlyOnRight().size());
+        assertEquals(0, d.entriesDiffering().size());
+
+        // the presence is checked after the lookup, since a wrapped map could contain null values
+        d = CompareMaps.getInstance().compare(left, Collections.synchronizedMap(new AddAfterLookupMap()));
+        assertEquals(Collections.singletonMap(KEY_A, new ValueDifference<Integer>(1, 2)), d.entriesDiffering());
+        assertEquals(0, d.entriesOnlyOnLeft().size());
+        assertEquals(0, d.entriesOnlyOnRight().size());
+    }
+
+
+    /**
+     * A key which is added to the right map by another thread is recognized by the comparator of the right map
+     */
+    @Test
+    public void concurrentAddWithComparator() {
+        Map<String, Integer> left = new LinkedHashMap<String, Integer>();
+        left.put(null, 0);
+        left.put(KEY_UPPER_A, 1);
+        IMapDifference<String, Integer> d = CompareMaps.getInstance().compare(left, new AddLowerCaseAfterLookupMap());
+        assertEquals(left, d.entriesOnlyOnLeft());
+        assertEquals(0, d.entriesOnlyOnRight().size());
+    }
+
+
+    /**
+     * An entry of a wrapped identity map is reported on the right side, also if the left map has an equal key
+     */
+    @Test
+    public void wrappedIdentityMap() {
+        Map<String, Integer> identityMap = new IdentityHashMap<String, Integer>();
+        identityMap.put(new String(KEY_A), 2);
+        Map<String, Integer> left = Collections.singletonMap(KEY_A, 1);
+        IMapDifference<String, Integer> d = CompareMaps.getInstance().compare(left, Collections.unmodifiableMap(identityMap));
+        assertEquals(left, d.entriesOnlyOnLeft());
+        assertEquals(Collections.singletonMap(KEY_A, 2), d.entriesOnlyOnRight());
+    }
+
+
+    /**
+     * Null values are values: they are not mixed up with a missing key
+     */
+    @Test
+    public void nullValues() {
+        Map<String, Integer> left = new LinkedHashMap<String, Integer>();
+        left.put(KEY_A, null);
+        left.put(KEY_B, 2);
+        left.put(KEY_UPPER_A, null);
+        Map<String, Integer> hashMap = new LinkedHashMap<String, Integer>();
+        hashMap.put(KEY_A, null);
+        hashMap.put(KEY_B, null);
+
+        for (Map<String, Integer> right : Arrays.asList(hashMap, new TreeMap<String, Integer>(hashMap))) {
+            IMapDifference<String, Integer> d = CompareMaps.getInstance().compare(left, right);
+            assertEquals(Collections.singletonMap(KEY_A, null), d.entriesInCommon());
+            assertEquals(Collections.singletonMap(KEY_B, new ValueDifference<Integer>(2, null)), d.entriesDiffering());
+            assertEquals(Collections.singletonMap(KEY_UPPER_A, null), d.entriesOnlyOnLeft());
+            assertEquals(0, d.entriesOnlyOnRight().size());
+        }
+    }
+
+
+    /**
+     * A concurrent map which simulates another thread: a missing key is added immediately after it was looked up
+     */
+    private static final class AddAfterLookupMap extends ConcurrentHashMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+
+
+        /**
+         * @see java.util.concurrent.ConcurrentHashMap#get(java.lang.Object)
+         */
+        @Override
+        public Integer get(Object key) {
+            final Integer result = super.get(key);
+            putIfAbsent((String) key, 2);
+            return result;
+        }
+    }
+
+
+    /**
+     * A case-insensitive concurrent map which simulates another thread: a missing key is added in lower case after it was looked up
+     */
+    private static final class AddLowerCaseAfterLookupMap extends ConcurrentSkipListMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+
+
+        /**
+         * Constructor for AddLowerCaseAfterLookupMap
+         */
+        AddLowerCaseAfterLookupMap() {
+            super(String.CASE_INSENSITIVE_ORDER);
+        }
+
+
+        /**
+         * @see java.util.concurrent.ConcurrentSkipListMap#get(java.lang.Object)
+         */
+        @Override
+        public Integer get(Object key) {
+            final Integer result = super.get(key);
+            putIfAbsent(((String) key).toLowerCase(), 2);
+            return result;
+        }
+    }
+
+
+    /**
+     * A concurrent map which simulates another thread: a key is removed immediately after it was looked up
+     */
+    private static final class RemoveAfterLookupMap extends ConcurrentHashMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+
+
+        /**
+         * It is also used by {@link ConcurrentHashMap#containsKey(java.lang.Object)}.
+         *
+         * @see java.util.concurrent.ConcurrentHashMap#get(java.lang.Object)
+         */
+        @Override
+        public Integer get(Object key) {
+            final Integer result = super.get(key);
+            remove(key);
+            return result;
+        }
     }
 }

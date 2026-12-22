@@ -22,6 +22,7 @@ public final class RegularExpressionUtil {
     /** The default maximum cache size */
     public static final int DEFAULT_MAX_SIZE = 64;
 
+    private static final int INITIAL_CAPACITY = 16;
     private final Map<String, Pattern> cache;
 
 
@@ -149,7 +150,7 @@ public final class RegularExpressionUtil {
          * @param maxSize the maximum number of entries
          */
         LruCache(int maxSize) {
-            super(maxSize, 0.75f, true); // access-order
+            super(INITIAL_CAPACITY, 0.75f, true); // access-order; it grows on demand, a large max size does not allocate memory
             this.maxSize = maxSize;
         }
 

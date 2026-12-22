@@ -34,6 +34,14 @@ tasks.withType(JavaCompile) {
 
 
 /****************************************************************************************
+ * Compile against the API of Java 8, so that the usage of a newer API is a compile error
+ ****************************************************************************************/
+compileJava {
+    options.release = 8
+}
+
+
+/****************************************************************************************
  * Integration test with toolarium-java-agent
  ****************************************************************************************/
 def agentJar = file("${rootDir}/lib-test/toolarium-java-agent-1.0.0.jar")

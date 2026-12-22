@@ -11,7 +11,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Calendar;
+import java.util.Locale;
 import java.util.SimpleTimeZone;
 import java.util.TimeZone;
 import org.junit.jupiter.api.Test;
@@ -204,5 +208,81 @@ public class DateUtilTest {
         } finally {
             TimeZone.setDefault(previousTimeZone);
         }
+    }
+
+
+    /**
+     * The Gregorian calendar is used independent of the default locale
+     */
+    @Test
+    public void testDefaultLocaleWithOtherCalendar() {
+        final java.util.Date expectedDate = DateUtil.getInstance().createDate(2024, 1, 10);
+        final java.util.Date expectedTimeStamp = DateUtil.getInstance().createTimeStamp(2024, 1, 10, 11, 22, 0, 0);
+        final Locale previousLocale = Locale.getDefault();
+        try {
+            for (String languageTag : new String[] {"th-TH", "ja-JP-u-ca-japanese"}) {
+                Locale.setDefault(Locale.forLanguageTag(languageTag));
+                assertEquals(expectedDate, DateUtil.getInstance().createDate(2024, 1, 10));
+                assertEquals(expectedTimeStamp, DateUtil.getInstance().createTimeStamp(2024, 1, 10, 11, 22, 0, 0));
+                assertEquals(LocalDate.of(2024, 2, 10), DateUtil.getInstance().toLocalDate(DateUtil.getInstance().createTimeStamp(2024, 1, 10)));
+                assertEquals(expectedDate, DateUtil.getInstance().parseDate("10.02.2024"));
+                assertEquals(expectedTimeStamp, DateUtil.getInstance().parseDate("10.02.2024@11:22"));
+                assertEquals("10.02.2024@11:22:00", DateUtil.getInstance().toDateString(expectedTimeStamp));
+                assertNotNull(DateUtil.getInstance().parseTime("12:30"));
+            }
+        } finally {
+            Locale.setDefault(previousLocale);
+        }
+    }
+
+
+    /**
+     * A date without a time results in the start of the day, also if the daylight saving time starts at midnight
+     */
+    @Test
+    public void testDateWithoutMidnight() {
+        final TimeZone previousTimeZone = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/Sao_Paulo"));
+            java.util.Date startOfDay = java.util.Date.from(Instant.parse("2018-11-04T03:00:00Z"));
+            assertEquals(startOfDay, DateUtil.getInstance().createDate(2018, 10, 4));
+            assertEquals(startOfDay, DateUtil.getInstance().parseDate("04.11.2018"));
+            assertEquals(startOfDay, DateUtil.getInstance().parseDate("2018-11-04", "T"));
+            assertEquals("04.11.2018@01:00:00", DateUtil.getInstance().toDateString(startOfDay));
+
+            // an explicit time in the gap and invalid dates are still rejected
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> DateUtil.getInstance().parseDate("04.11.2018@00:00"));
+            assertEquals("Invalid start date: 04.11.2018@00:00", e.getMessage());
+            assertThrows(IllegalArgumentException.class, () -> DateUtil.getInstance().createTimeStamp(2018, 10, 4, 0, 30, 0, 0));
+            assertThrows(IllegalArgumentException.class, () -> DateUtil.getInstance().parseDate("31.02.2018"));
+            e = assertThrows(IllegalArgumentException.class, () -> DateUtil.getInstance().createDate(2018, 1, 31));
+            assertEquals("Invalid date: 2018-2-31 0:0:0.0", e.getMessage());
+
+            // the whole day does not exist: change of the date line
+            TimeZone.setDefault(TimeZone.getTimeZone("Pacific/Apia"));
+            assertThrows(IllegalArgumentException.class, () -> DateUtil.getInstance().createDate(2011, 11, 30));
+        } finally {
+            TimeZone.setDefault(previousTimeZone);
+        }
+    }
+
+
+    /**
+     * The date classes of java.sql are supported, the nanoseconds of a timestamp are kept
+     */
+    @Test
+    public void testSqlDates() {
+        LocalDate localDate = LocalDate.of(2024, 2, 10);
+        java.sql.Date sqlDate = java.sql.Date.valueOf(localDate);
+        assertEquals(localDate, DateUtil.getInstance().toLocalDate(sqlDate));
+        assertEquals(localDate.atStartOfDay(), DateUtil.getInstance().toLocalDateTime(sqlDate));
+        assertEquals("10.02.2024@00:00:00", DateUtil.getInstance().toDateString(sqlDate));
+        assertEquals("1970-01-01T00:00:01.500Z", DateUtil.getInstance().toTimestampString(new java.sql.Date(1500)));
+
+        LocalTime localTime = LocalTime.of(11, 22, 33);
+        assertEquals(localTime, DateUtil.getInstance().toLocalDateTime(java.sql.Time.valueOf(localTime)).toLocalTime());
+
+        LocalDateTime localDateTime = LocalDateTime.of(2024, 2, 10, 11, 22, 33, 123456789);
+        assertEquals(localDateTime, DateUtil.getInstance().toLocalDateTime(java.sql.Timestamp.valueOf(localDateTime)));
     }
 }

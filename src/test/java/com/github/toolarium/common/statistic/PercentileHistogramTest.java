@@ -18,9 +18,11 @@ import java.io.IOException;
 import java.io.InvalidObjectException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import org.junit.jupiter.api.Test;
@@ -343,6 +345,28 @@ public class PercentileHistogramTest {
 
 
     /**
+     * Test that serialized bucket counts which exceed the long range are rejected with the overflow as cause.
+     *
+     * @throws Exception in case of error
+     */
+    @Test
+    public void testDeserializationOfBucketOverflow() throws Exception {
+        PercentileHistogram original = new PercentileHistogram();
+        original.add(0);
+        original.add(1);
+        byte[] data = serialize(original);
+
+        // the first two buckets have the count 1, the third is empty
+        int bucketPos = indexOf(data, ByteBuffer.allocate(3 * Long.BYTES).putLong(1L).putLong(1L).putLong(0L).array());
+        assertTrue(bucketPos >= 0);
+        ByteBuffer.wrap(data).putLong(bucketPos, Long.MAX_VALUE);
+
+        InvalidObjectException e = assertThrows(InvalidObjectException.class, () -> deserialize(data));
+        assertEquals(ArithmeticException.class, e.getCause().getClass());
+    }
+
+
+    /**
      * Serializes an object.
      *
      * @param object the object to serialize
@@ -521,6 +545,186 @@ public class PercentileHistogramTest {
 
 
     /**
+     * Test the merged histogram is identical to one histogram which holds all values and the source is not changed.
+     */
+    @Test
+    public void testMerge() {
+        Random random = new Random(11);
+        PercentileHistogram expected = new PercentileHistogram();
+        PercentileHistogram target = new PercentileHistogram();
+        PercentileHistogram source = new PercentileHistogram();
+        for (int i = 0; i < SAMPLES; i++) {
+            long small = (long) (random.nextDouble() * 10 * MB);
+            long large = (long) (random.nextDouble() * 16 * GB);
+            target.add(small);
+            source.add(large);
+            expected.add(small);
+            expected.add(large);
+        }
+
+        final PercentileHistogram sourceBefore = source.clone();
+        target.merge(source);
+        assertEquals(2 * SAMPLES, target.getCount());
+        assertEquals(expected, target);
+        assertArrayEquals(expected.getValuesAtQuantiles(QUANTILES), target.getValuesAtQuantiles(QUANTILES));
+        assertEquals(sourceBefore, source);
+
+        // both histograms stay independent
+        target.add(GB);
+        assertEquals(sourceBefore, source);
+    }
+
+
+    /**
+     * Test the merge of empty histograms in both directions.
+     */
+    @Test
+    public void testMergeEmpty() {
+        PercentileHistogram histogram = new PercentileHistogram();
+        histogram.add(5);
+        histogram.add(GB);
+        PercentileHistogram before = histogram.clone();
+
+        histogram.merge(new PercentileHistogram());
+        assertEquals(before, histogram);
+
+        PercentileHistogram target = new PercentileHistogram();
+        target.merge(histogram);
+        assertEquals(before, target);
+
+        // the target does not share its state with the source
+        target.add(GB);
+        assertEquals(before, histogram);
+
+        PercentileHistogram empty = new PercentileHistogram();
+        empty.merge(new PercentileHistogram());
+        assertEquals(new PercentileHistogram(), empty);
+    }
+
+
+    /**
+     * Test the merge of a histogram into itself doubles the count of each value.
+     */
+    @Test
+    public void testMergeItself() {
+        PercentileHistogram histogram = new PercentileHistogram();
+        PercentileHistogram expected = new PercentileHistogram();
+        for (long value : new long[] {1, 2000, 3 * GB}) {
+            histogram.add(value);
+            expected.add(value);
+            expected.add(value);
+        }
+
+        histogram.merge(histogram);
+        assertEquals(expected, histogram);
+    }
+
+
+    /**
+     * Test the merge is rejected and does not change the histogram if the number of values exceeds the long range.
+     */
+    @Test
+    public void testMergeOverflow() {
+        PercentileHistogram histogram = new PercentileHistogram();
+        histogram.add(1);
+        for (int i = 0; i < 62; i++) {
+            histogram.merge(histogram);
+        }
+        assertEquals(1L << 62, histogram.getCount());
+
+        PercentileHistogram before = histogram.clone();
+        assertThrows(ArithmeticException.class, () -> histogram.merge(histogram));
+        assertThrows(ArithmeticException.class, () -> histogram.merge(before));
+        assertEquals(before, histogram);
+    }
+
+
+    /**
+     * Test the merge keeps values above the configured range, the maximum is still reported exactly.
+     */
+    @Test
+    public void testMergeAboveConfiguredRange() {
+        PercentileHistogram target = new PercentileHistogram(1000L);
+        target.add(10);
+        PercentileHistogram source = new PercentileHistogram(1000L);
+        source.add(5);
+        source.add(1_000_000);
+
+        target.merge(source);
+        assertEquals(3, target.getCount());
+        assertEquals(5, target.getValueAtQuantile(0.0));
+        assertEquals(1_000_000, target.getValueAtQuantile(1.0));
+    }
+
+
+    /**
+     * Test the merge of an invalid histogram is rejected and does not change the target.
+     */
+    @Test
+    public void testMergeInvalid() {
+        PercentileHistogram small = new PercentileHistogram(4 * GB);
+        small.add(GB);
+        PercentileHistogram large = new PercentileHistogram();
+        large.add(2 * GB);
+        final PercentileHistogram smallBefore = small.clone();
+        final PercentileHistogram largeBefore = large.clone();
+
+        assertThrows(IllegalArgumentException.class, () -> small.merge(large));
+        assertThrows(IllegalArgumentException.class, () -> large.merge(small));
+        assertThrows(IllegalArgumentException.class, () -> small.merge(null));
+        assertEquals(smallBefore, small);
+        assertEquals(largeBefore, large);
+    }
+
+
+    /**
+     * Test that two threads which merge into each other do not deadlock.
+     *
+     * @throws InterruptedException in case of interrupt
+     */
+    @Test
+    public void testConcurrentMergeNoDeadlock() throws InterruptedException {
+        final PercentileHistogram a = new PercentileHistogram(1000L);
+        final PercentileHistogram b = new PercentileHistogram(1000L);
+        // only the termination is verified: the counts depend on the timing of the threads
+        final int rounds = 1_000;
+        final int loops = 10;
+
+        Thread[] threads = new Thread[] {
+            new Thread(() -> mergeRepeatedly(a, b, rounds, loops)),
+            new Thread(() -> mergeRepeatedly(b, a, rounds, loops))
+        };
+        for (Thread t : threads) {
+            t.setDaemon(true);
+            t.start();
+        }
+        for (Thread t : threads) {
+            t.join(30_000L);
+            assertTrue(!t.isAlive(), "merge deadlocked");
+        }
+    }
+
+
+    /**
+     * Merges the source repeatedly into the target.
+     *
+     * @param target the target histogram, it is cleared in each round
+     * @param source the source histogram
+     * @param rounds the number of rounds
+     * @param loops the number of merges in each round
+     */
+    private static void mergeRepeatedly(PercentileHistogram target, PercentileHistogram source, int rounds, int loops) {
+        for (int round = 0; round < rounds; round++) {
+            target.clear();
+            target.add(round);
+            for (int i = 0; i < loops; i++) {
+                target.merge(source);
+            }
+        }
+    }
+
+
+    /**
      * Test the clone of a subclass keeps its class and is independent.
      */
     @Test
@@ -538,5 +742,102 @@ public class PercentileHistogramTest {
         assertEquals(1, histogram.getCount());
         assertEquals(2, clone.getCount());
         assertEquals(GB, histogram.getValueAtQuantile(1.0));
+    }
+
+
+    /**
+     * Test a value can be recorded while the histogram is written to a stream, the written data is not affected.
+     *
+     * @throws Exception in case of error
+     */
+    @Test
+    public void testAddWhileSerializing() throws Exception {
+        final PercentileHistogram histogram = new PercentileHistogram();
+        histogram.add(5);
+        histogram.add(GB);
+        final PercentileHistogram before = histogram.clone();
+        final AtomicBoolean added = new AtomicBoolean();
+        final ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        OutputStream slowStream = new OutputStream() {
+            /**
+             * @see java.io.OutputStream#write(int)
+             */
+            @Override
+            public void write(int b) throws IOException {
+                write(new byte[] {(byte) b}, 0, 1);
+            }
+
+
+            /**
+             * A write in the middle of the counts only returns after another thread has recorded a value (or after a timeout).
+             *
+             * @see java.io.OutputStream#write(byte[], int, int)
+             */
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                if (bos.size() > 4_096 && !added.get()) {
+                    Thread writer = new Thread(() -> {
+                        histogram.add(7);
+                        added.set(true);
+                    });
+                    writer.setDaemon(true);
+                    writer.start();
+                    try {
+                        writer.join(10_000L);
+                    } catch (InterruptedException e) {
+                        throw new IOException(e);
+                    }
+                    assertTrue(added.get(), "The histogram is locked while it is written.");
+                }
+                bos.write(b, off, len);
+            }
+        };
+
+        try (ObjectOutputStream oos = new ObjectOutputStream(slowStream)) {
+            oos.writeObject(histogram);
+        }
+        assertTrue(added.get());
+        assertEquals(before, deserialize(bos.toByteArray()));
+        assertEquals(3, histogram.getCount());
+    }
+
+
+    /**
+     * Test the merge of a histogram into itself is atomic: a concurrent clear is never partly undone.
+     *
+     * @throws InterruptedException in case of interrupt
+     */
+    @Test
+    public void testMergeItselfIsAtomic() throws InterruptedException {
+        final PercentileHistogram histogram = new PercentileHistogram(1000L);
+        final AtomicBoolean stop = new AtomicBoolean();
+        final CountDownLatch started = new CountDownLatch(1);
+        Thread merger = new Thread(() -> {
+            while (!stop.get()) {
+                try {
+                    histogram.merge(histogram);
+                } catch (ArithmeticException e) {
+                    // the main thread was paused before the clear for more than 62 merges: continue after the clear
+                    Thread.yield();
+                }
+                started.countDown();
+            }
+        });
+        merger.setDaemon(true);
+        merger.start();
+        started.await();
+
+        try {
+            for (int i = 0; i < 50_000; i++) {
+                histogram.add(1);
+                histogram.clear();
+                assertEquals(0, histogram.getCount());
+            }
+            assertTrue(merger.isAlive(), "merge ended too early");
+        } finally {
+            stop.set(true);
+        }
+        merger.join(30_000L);
+        assertTrue(!merger.isAlive(), "merge deadlocked");
     }
 }

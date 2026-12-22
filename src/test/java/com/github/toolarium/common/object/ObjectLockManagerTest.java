@@ -7,6 +7,7 @@ package com.github.toolarium.common.object;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -17,8 +18,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.Serializable;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.ConcurrentModificationException;
+import java.util.Iterator;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -104,7 +109,7 @@ public class ObjectLockManagerTest {
         assertObjectLockManagerStatistic(o, 3.0, 0.0, 0.0, 1L);
 
         assertTrue(o.lock(LIST2).isEmpty());
-        ThreadUtil.getInstance().sleep(100L);
+        ThreadUtil.getInstance().sleep(150L);
         assertEquals(LIST2, o.lock(LIST2));
         assertEquals(LIST2, o.unlock(LIST2));
         assertObjectLockManagerStatistic(o, 2.0, 1.0, 0.0, 1L);
@@ -121,7 +126,7 @@ public class ObjectLockManagerTest {
         assertEquals(LIST5, o.unlock(LIST5));
         assertObjectLockManagerStatistic(o, 2.2, 3.0, 0.0, 2L);
 
-        ThreadUtil.getInstance().sleep(100L);
+        ThreadUtil.getInstance().sleep(150L);
         o.setObjectLockSize(null);
         assertEquals(LIST1, o.lock(LIST1));
         assertEquals(LIST1, o.unlock(LIST1));
@@ -314,5 +319,151 @@ public class ObjectLockManagerTest {
         o.setUnlockTimeout(null);
         assertTrue(o.toString().contains("unlockMap=0"));
         assertEquals(LIST2, o.lock(LIST2));
+    }
+
+
+    /**
+     * If an element throws an exception, the elements locked by this call are released, the others stay locked
+     */
+    @Test
+    void failingElementReleasesLocks() {
+        ObjectLockManager o = new ObjectLockManager();
+        assertEquals(LIST5, o.lock(LIST5));
+
+        // the hash code fails
+        assertThrows(UnsupportedOperationException.class, () -> o.lock(Arrays.asList(9, 0, 1, new FailingElement(null))));
+        assertTrue(o.toString().contains(", lockMap=1,"));
+
+        // equals fails: the element has the same hash code as the locked element 1
+        assertThrows(UnsupportedOperationException.class, () -> o.lock(Arrays.asList(0, 1, new FailingElement(1))));
+        assertTrue(o.toString().contains(", lockMap=1,"));
+
+        assertEquals(LIST2, o.lock(LIST2));
+        assertTrue(o.lock(LIST5).isEmpty());
+        assertEquals(3L, o.getLockStatistic().getCounter()); // the failed calls are not counted
+    }
+
+
+    /**
+     * If the list is changed while it is read, the elements locked by this call are released
+     */
+    @Test
+    void failingIterationReleasesLocks() {
+        List<Integer> changing = new ArrayList<Integer>(LIST2) {
+            private static final long serialVersionUID = 1L;
+
+            /**
+             * @see java.util.ArrayList#iterator()
+             */
+            @Override
+            public Iterator<Integer> iterator() {
+                final Iterator<Integer> iterator = super.iterator();
+                return new Iterator<Integer>() {
+                    /**
+                     * @see java.util.Iterator#hasNext()
+                     */
+                    @Override
+                    public boolean hasNext() {
+                        return iterator.hasNext();
+                    }
+
+
+                    /**
+                     * @see java.util.Iterator#next()
+                     */
+                    @Override
+                    public Integer next() {
+                        final Integer element = iterator.next();
+                        if (element == 1) {
+                            add(100); // the next element fails with a ConcurrentModificationException
+                        }
+                        return element;
+                    }
+                };
+            }
+        };
+
+        ObjectLockManager o = new ObjectLockManager();
+        assertThrows(ConcurrentModificationException.class, () -> o.lock(changing));
+        assertEquals(LIST2, o.lock(LIST2));
+    }
+
+
+    /**
+     * Expired elements are removed, also if elements which expire later were unlocked before
+     *
+     * @throws IOException in case of an I/O error
+     * @throws ClassNotFoundException in case the class could not be found
+     */
+    @Test
+    void cleanupRemovesOnlyExpiredElements() throws IOException, ClassNotFoundException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(bos)) {
+            oos.writeObject(new ObjectLockManager(null, Long.MAX_VALUE));
+        }
+
+        ObjectLockManager deserialized;
+        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(bos.toByteArray()))) {
+            deserialized = (ObjectLockManager) ois.readObject();
+        }
+
+        for (ObjectLockManager o : Arrays.asList(new ObjectLockManager(null, Long.MAX_VALUE), deserialized)) {
+            o.cleanupAfterUnlock(false);
+            o.unlock(o.lock(LIST2));
+            o.setUnlockTimeout(0L);
+            o.unlock(o.lock(LIST3));
+            assertTrue(o.toString().contains("unlockMap=6"));
+
+            o.cleanup();
+            assertTrue(o.toString().contains("unlockMap=3"));
+            assertTrue(o.lock(LIST2).isEmpty());
+
+            // the first unlock of an element runs the cleanup
+            o.cleanupAfterUnlock(true);
+            o.unlock(o.lock(LIST3));
+            assertTrue(o.toString().contains("unlockMap=3"));
+        }
+    }
+
+
+    /**
+     * Defines an element which fails
+     *
+     * @author patrick
+     */
+    private static final class FailingElement implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private final Integer hash;
+
+
+        /**
+         * Constructor for FailingElement
+         *
+         * @param hash the hash code or null if the hash code fails
+         */
+        private FailingElement(Integer hash) {
+            this.hash = hash;
+        }
+
+
+        /**
+         * @see java.lang.Object#hashCode()
+         */
+        @Override
+        public int hashCode() {
+            if (hash == null) {
+                throw new UnsupportedOperationException("hashCode");
+            }
+            return hash;
+        }
+
+
+        /**
+         * @see java.lang.Object#equals(java.lang.Object)
+         */
+        @Override
+        public boolean equals(Object obj) {
+            throw new UnsupportedOperationException("equals");
+        }
     }
 }

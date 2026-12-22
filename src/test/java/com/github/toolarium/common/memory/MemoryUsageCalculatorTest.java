@@ -7,13 +7,17 @@ package com.github.toolarium.common.memory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.lang.management.ManagementFactory;
 import java.lang.ref.WeakReference;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
@@ -188,6 +192,102 @@ public class MemoryUsageCalculatorTest {
         ArrayHolder(Object array, String text) {
             this.array = array;
             this.text = text;
+        }
+    }
+
+
+    /**
+     * Test that an object whose class declares a field with a missing type is only measured shallow.
+     *
+     * @throws Exception in case of an error
+     */
+    @Test
+    public void testMissingFieldType() throws Exception {
+        Object obj = new MissingTypeClassLoader().loadClass(MissingTypeHolder.class.getName()).getDeclaredConstructor().newInstance();
+        assertThrows(NoClassDefFoundError.class, () -> obj.getClass().getDeclaredFields());
+
+        // the array, the object and the other element of the array
+        assertEquals(3L, new MemoryUsageCalculator().deepSizeOf(new Object[] {obj, new int[1]}, o -> 1L));
+    }
+
+
+    /**
+     * Test that many references to the same object need no additional memory during the traversal.
+     */
+    @Test
+    public void testManyReferencesToSameObject() {
+        final int[] element = new int[1];
+        final Object[] array = new Object[1_000_000];
+        Arrays.fill(array, element);
+        array[1] = array;
+
+        final MemoryUsageCalculator calculator = new MemoryUsageCalculator();
+        assertEquals(2L, calculator.deepSizeOf(array, obj -> 1L));
+
+        java.lang.management.ThreadMXBean bean = ManagementFactory.getThreadMXBean();
+        if (bean instanceof com.sun.management.ThreadMXBean && ((com.sun.management.ThreadMXBean) bean).isThreadAllocatedMemorySupported()) {
+            final com.sun.management.ThreadMXBean threadBean = (com.sun.management.ThreadMXBean) bean;
+            final long start = threadBean.getCurrentThreadAllocatedBytes();
+            calculator.deepSizeOf(array, obj -> 1L);
+            final long allocated = threadBean.getCurrentThreadAllocatedBytes() - start;
+            assertTrue(allocated < 1_000_000L, "Unexpected allocated bytes: " + allocated);
+        }
+    }
+
+
+    /**
+     * The type which is not available in the {@link MissingTypeClassLoader}
+     */
+    public static class MissingType {
+    }
+
+
+    /**
+     * Holder of a field with a type which is not available
+     */
+    public static class MissingTypeHolder {
+        private MissingType missing;
+        private Object text = "text";
+    }
+
+
+    /**
+     * Class loader which defines the {@link MissingTypeHolder} and does not find the {@link MissingType}
+     */
+    private static class MissingTypeClassLoader extends ClassLoader {
+
+        /**
+         * Constructor for MissingTypeClassLoader
+         */
+        MissingTypeClassLoader() {
+            super(MemoryUsageCalculatorTest.class.getClassLoader());
+        }
+
+
+        /**
+         * @see java.lang.ClassLoader#loadClass(java.lang.String, boolean)
+         */
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (MissingType.class.getName().equals(name)) {
+                throw new ClassNotFoundException(name);
+            }
+
+            if (!MissingTypeHolder.class.getName().equals(name)) {
+                return super.loadClass(name, resolve);
+            }
+
+            Class<?> loadedClass = findLoadedClass(name);
+            if (loadedClass == null) {
+                try (InputStream in = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                    byte[] data = in.readAllBytes();
+                    loadedClass = defineClass(name, data, 0, data.length);
+                } catch (IOException e) {
+                    throw new ClassNotFoundException(name, e);
+                }
+            }
+
+            return loadedClass;
         }
     }
 }

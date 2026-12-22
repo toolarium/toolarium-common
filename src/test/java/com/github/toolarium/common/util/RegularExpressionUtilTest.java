@@ -200,4 +200,17 @@ public class RegularExpressionUtilTest {
         assertTrue(util.compile("   ").matcher("   ").matches());
         assertEquals(2, util.getCacheSize());
     }
+
+
+    /**
+     * Test that a large max size does not allocate the memory in advance
+     */
+    @Test
+    public void testLargeMaxSize() {
+        RegularExpressionUtil util = new RegularExpressionUtil(Integer.MAX_VALUE);
+        for (int i = 0; i < 100; i++) {
+            util.compile("large" + i);
+        }
+        assertEquals(100, util.getCacheSize());
+    }
 }

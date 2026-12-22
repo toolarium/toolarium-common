@@ -35,6 +35,8 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
     private static final Logger LOG = LoggerFactory.getLogger(BandwidthThrottling.class);
     private static final long ONE_SECOND_NANOS = 1_000_000_000L;
     private static final long MAX_WAIT_TIME = 60_000L;
+    private static final long MAX_SLEEP_TIME = 100L; // a waiting call notices after this time that the throttling is disabled
+    private static final long ONE_MILLISECOND_NANOS = 1_000_000L;
     private static final long TOKEN_STORE_RETRY_PAUSE = 5_000L;
     private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss.SSS").withZone(ZoneId.systemDefault());
     private static final TimeDifferenceFormatter TIME_DIFFERENCE_FORMATTER = new TimeDifferenceFormatter();
@@ -47,7 +49,7 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
 
     // the optional shared token store, it is not serialized
     private transient IBandwidthThrottlingTokenStore tokenStore;
-    private transient Long tokenStoreFailedTime; // the time of the last failure of the token store, null if it works
+    private transient Long tokenStoreFailedNanos; // the System.nanoTime of the last failure of the token store, null if it works
 
     // the local token bucket, based on a monotonic clock
     private transient boolean bucketStarted;
@@ -113,13 +115,14 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
      * Checks the bandwidth and waits (at most 60 seconds) until the next call is allowed by the configured bandwidth.
      * The time spent in the token store counts toward the 60 seconds: once they are exceeded, the token store is not
      * called again and the call passes. The object monitor is not held while waiting. If the calling thread is interrupted, the wait stops immediately
-     * and the interrupt flag of the thread remains set.
+     * and the interrupt flag of the thread remains set. If the bandwidth is set to 0 or {@link #NO_BANDWIDTH}, a waiting call passes
+     * after a short time; a running call of the token store is not interrupted.
      *
      * @see com.github.toolarium.common.bandwidth.IBandwidthThrottling#bandwidthCheck()
      */
     @Override
     public void bandwidthCheck() {
-        final long bandwidthCheckStart = System.currentTimeMillis();
+        final long startNanos = System.nanoTime();
         final long maxWaitTime = getMaxWaitTime();
         synchronized (this) {
             if (bandwidth <= 0) {
@@ -127,7 +130,7 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
             }
 
             if (startTime == null) {
-                startTime = bandwidthCheckStart;
+                startTime = System.currentTimeMillis();
             }
         }
 
@@ -140,27 +143,31 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
                 // local token bucket: the token is reserved immediately, the call passes after the wait time without a
                 // further check, so the waiting calls pass in the order of their arrival
                 synchronized (this) {
-                    waitTime = calculateWaitTime();
-                    tokens -= 1;
+                    if (bandwidth <= 0) {
+                        waitTime = 0L; // disabled in the meantime
+                    } else {
+                        waitTime = calculateWaitTime();
+                        tokens -= 1;
+                        reserved = true;
+                    }
                 }
-                reserved = true;
             }
 
             // the time spent in the token store counts toward the maximum wait time
-            final long remainingTime = maxWaitTime - (System.currentTimeMillis() - bandwidthCheckStart);
+            final long remainingTime = maxWaitTime - getElapsedTime(startNanos);
             if (waitTime <= 0 || remainingTime <= 0) {
                 waiting = false;
             } else {
                 // sleep outside of the monitor
-                boolean interrupted = ThreadUtil.getInstance().sleep(Math.max(1L, Math.min(waitTime, remainingTime)));
-                if (reserved || interrupted || (System.currentTimeMillis() - bandwidthCheckStart >= maxWaitTime)) {
+                boolean stopped = sleep(Math.max(1L, Math.min(waitTime, remainingTime)), reserved);
+                if (reserved || stopped || getElapsedTime(startNanos) >= maxWaitTime) {
                     waiting = false;
                 }
             }
         }
 
         synchronized (this) {
-            sleepStatisticCounter.add(System.currentTimeMillis() - bandwidthCheckStart);
+            sleepStatisticCounter.add(getElapsedTime(startNanos));
             lastUpdateTime = System.currentTimeMillis();
             count++;
             countCallOfSecond();
@@ -175,6 +182,48 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
      */
     long getMaxWaitTime() {
         return MAX_WAIT_TIME;
+    }
+
+
+    /**
+     * Gets the elapsed time. It is based on the monotonic clock, so a change of the system time has no influence.
+     *
+     * @param startNanos the start, a value of {@link System#nanoTime()}
+     * @return the elapsed time in milliseconds
+     */
+    private static long getElapsedTime(long startNanos) {
+        return (System.nanoTime() - startNanos) / ONE_MILLISECOND_NANOS;
+    }
+
+
+    /**
+     * Sleeps in short steps, so that a waiting call passes soon after the throttling is disabled. The caller must not
+     * hold the object monitor.
+     *
+     * @param time the time to sleep in milliseconds, must be positive
+     * @param reserved true if a token of the local token bucket is reserved, it is given back if the throttling is disabled
+     * @return true if the sleep was stopped, because the thread was interrupted or the throttling is disabled
+     */
+    private boolean sleep(long time, boolean reserved) {
+        final long startNanos = System.nanoTime();
+        long remainingTime = time;
+        while (remainingTime > 0) {
+            synchronized (this) {
+                if (bandwidth <= 0) {
+                    if (reserved) {
+                        tokens += 1;
+                    }
+                    return true;
+                }
+            }
+
+            if (ThreadUtil.getInstance().sleep(Math.min(remainingTime, MAX_SLEEP_TIME))) {
+                return true;
+            }
+            remainingTime = (time * ONE_MILLISECOND_NANOS - (System.nanoTime() - startNanos)) / ONE_MILLISECOND_NANOS;
+        }
+
+        return false;
     }
 
 
@@ -210,13 +259,18 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
      * local token bucket is used until the token store works again. After a failure the token store is not called
      * for 5 seconds, so that a token store which is down does not slow down every call.
      *
-     * @return the time to wait in milliseconds (0 if a token was taken) or null if no token store is set or it failed
+     * @return the time to wait in milliseconds (0 if a token was taken or the throttling is disabled) or null if no
+     *         token store is set or it failed
      */
     private Long acquireFromTokenStore() {
         final IBandwidthThrottlingTokenStore store;
         final long currentBandwidth;
         synchronized (this) {
-            if (tokenStoreFailedTime != null && (System.currentTimeMillis() - tokenStoreFailedTime) < TOKEN_STORE_RETRY_PAUSE) {
+            if (bandwidth <= 0) {
+                return 0L; // disabled in the meantime, the token store only supports a positive bandwidth
+            }
+
+            if (tokenStoreFailedNanos != null && getElapsedTime(tokenStoreFailedNanos) < TOKEN_STORE_RETRY_PAUSE) {
                 return null;
             }
 
@@ -231,8 +285,8 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
         try {
             final long waitTime = store.acquire(currentBandwidth);
             synchronized (this) {
-                if (tokenStoreFailedTime != null) {
-                    tokenStoreFailedTime = null;
+                if (tokenStoreFailedNanos != null) {
+                    tokenStoreFailedNanos = null;
                     LOG.info("The token store works again, the shared bandwidth is used.");
                 }
             }
@@ -245,11 +299,11 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
                     LOG.debug(message, e);
                 }
 
-                if (tokenStoreFailedTime == null) {
+                if (tokenStoreFailedNanos == null) {
                     LOG.warn(message);
                 }
 
-                tokenStoreFailedTime = System.currentTimeMillis();
+                tokenStoreFailedNanos = System.nanoTime();
             }
 
             return null;
@@ -300,7 +354,7 @@ public class BandwidthThrottling implements IBandwidthThrottling, Serializable {
      */
     public synchronized void setTokenStore(IBandwidthThrottlingTokenStore tokenStore) {
         this.tokenStore = tokenStore;
-        this.tokenStoreFailedTime = null;
+        this.tokenStoreFailedNanos = null;
     }
 
 

@@ -179,6 +179,24 @@ public class RemainingTimeCalculatorTest {
 
 
     /**
+     * Test that the date classes of java.sql are supported, the nanoseconds of a timestamp are kept.
+     */
+    @Test
+    public void testSqlDates() {
+        RemainingTimeCalculator calculator = new RemainingTimeCalculator(new java.sql.Date(START.toEpochMilli()));
+        assertEquals(START, calculator.getStartTime());
+        assertEquals(START, new RemainingTimeCalculator(new java.sql.Time(START.toEpochMilli())).getStartTime());
+
+        java.sql.Date timestamp = new java.sql.Date(START.plus(Duration.ofMinutes(10)).toEpochMilli());
+        assertEquals(Date.from(START.plus(Duration.ofMinutes(40))), calculator.calculateEndTime(timestamp, 25));
+        assertEquals(Duration.ofMinutes(30).toMillis(), calculator.calculateRemainingTime(timestamp, 25));
+
+        Instant startWithNanos = START.plusNanos(123456789);
+        assertEquals(startWithNanos, new RemainingTimeCalculator(java.sql.Timestamp.from(startWithNanos)).getStartTime());
+    }
+
+
+    /**
      * Test the default constructor with the system clock.
      */
     @Test
@@ -187,6 +205,7 @@ public class RemainingTimeCalculatorTest {
         RemainingTimeCalculator calculator = new RemainingTimeCalculator();
         assertFalse(calculator.getStartTime().isBefore(before.minusSeconds(1)));
         assertNotNull(calculator.calculateRemainingTime(50));
+        assertFalse(new RemainingTimeCalculator((Date) null).getStartTime().isBefore(before.minusSeconds(1)));
     }
 
 

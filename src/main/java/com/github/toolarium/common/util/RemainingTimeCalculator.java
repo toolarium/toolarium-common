@@ -48,7 +48,7 @@ public final class RemainingTimeCalculator {
      * @param startTime the start time or <code>null</code> to start now
      */
     public RemainingTimeCalculator(Date startTime) {
-        this(Clock.systemUTC(), toInstant(startTime));
+        this(Clock.systemUTC(), DateUtil.getInstance().toInstant(startTime));
     }
 
 
@@ -154,7 +154,7 @@ public final class RemainingTimeCalculator {
      */
     public synchronized Date calculateEndTime(Date timestamp, double percentage) {
         validateTimestamp(timestamp);
-        final Instant result = calculateEndTime(timestamp.toInstant(), percentage);
+        final Instant result = calculateEndTime(DateUtil.getInstance().toInstant(timestamp), percentage);
         if (result == null) {
             return null;
         }
@@ -214,7 +214,7 @@ public final class RemainingTimeCalculator {
      */
     public synchronized long calculateRemainingTime(Date timestamp, double percentage) {
         validateTimestamp(timestamp);
-        final Duration result = calculateRemainingTime(timestamp.toInstant(), percentage);
+        final Duration result = calculateRemainingTime(DateUtil.getInstance().toInstant(timestamp), percentage);
         if (result == null) {
             return 0;
         }
@@ -276,20 +276,5 @@ public final class RemainingTimeCalculator {
         if (timestamp == null) {
             throw new IllegalArgumentException("Invalid timestamp, it must not be null!");
         }
-    }
-
-
-    /**
-     * Convert a date to an instant.
-     *
-     * @param date the date or <code>null</code>
-     * @return the instant or <code>null</code>
-     */
-    private static Instant toInstant(Date date) {
-        if (date == null) {
-            return null;
-        }
-
-        return date.toInstant();
     }
 }

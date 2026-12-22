@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Random;
 import org.junit.jupiter.api.Test;
 
@@ -194,5 +195,82 @@ public class Base58UtilTest {
         String encoded = Base58Util.getInstance().encodeString(source);
         assertEquals(result, encoded);
         assertEquals(source, Base58Util.getInstance().decodeString(encoded));
+    }
+
+
+    /**
+     * Test the encoding and decoding of all lengths against a simple reference implementation, with leading zeros and
+     * with the smallest and the largest values.
+     */
+    @Test
+    public void testReferenceImplementation() {
+        Random random = new Random(256);
+        for (int length = 1; length <= 100; length++) {
+            for (int zeros = 0; zeros <= Math.min(length, 6); zeros++) {
+                byte[] data = new byte[length];
+                random.nextBytes(data);
+                Arrays.fill(data, 0, zeros, (byte) 0);
+                assertReference(data);
+
+                Arrays.fill(data, zeros, length, (byte) 0xFF);
+                assertReference(data);
+
+                Arrays.fill(data, zeros, length, (byte) 0);
+                data[length - 1] = 1;
+                assertReference(data);
+            }
+        }
+    }
+
+
+    /**
+     * Test a larger input.
+     */
+    @Test
+    public void testLargeInput() {
+        byte[] data = new byte[5000];
+        new Random(5000).nextBytes(data);
+        assertReference(data);
+    }
+
+
+    /**
+     * Test the reported position of an invalid character.
+     */
+    @Test
+    public void testDecodeInvalidCharacterPosition() {
+        String valid = "111JxF12TrwUP45BMd";
+        for (int i = 0; i < valid.length(); i++) {
+            String invalid = valid.substring(0, i) + "0" + valid.substring(i + 1);
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> Base58Util.getInstance().decode(invalid));
+            assertEquals("Invalid base58 character at position " + i + "!", e.getMessage());
+        }
+    }
+
+
+    /**
+     * Assert that the data is encoded the same way as by a reference implementation and decoded back.
+     *
+     * @param data the data
+     */
+    private void assertReference(byte[] data) {
+        final String alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        final BigInteger base = BigInteger.valueOf(alphabet.length());
+        StringBuilder expected = new StringBuilder();
+        BigInteger number = new BigInteger(1, data);
+        while (number.signum() > 0) {
+            BigInteger[] result = number.divideAndRemainder(base);
+            expected.append(alphabet.charAt(result[1].intValue()));
+            number = result[0];
+        }
+
+        for (int i = 0; i < data.length && data[i] == 0; i++) {
+            expected.append(alphabet.charAt(0));
+        }
+
+        final byte[] copy = data.clone();
+        assertEquals(expected.reverse().toString(), Base58Util.getInstance().encode(data));
+        assertArrayEquals(copy, data);
+        assertArrayEquals(data, Base58Util.getInstance().decode(expected.toString()));
     }
 }
