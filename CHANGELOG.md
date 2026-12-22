@@ -5,13 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [ 1.2.4 ] - 2026-12-22
+
 ## [ 1.2.3 ] - 2026-12-22
 ### Added
 - `PercentileHistogram`: `merge` to combine histograms with the same range.
 - `DateUtil`: `toInstant`; `java.sql.Date` and `java.sql.Time` are supported.
+
 ### Changed
 - `FileUtil`: `readFileContent` with a URL stops after 30 seconds without data; another timeout can be passed as parameter.
 - `SecuredValue`: setting a value after `destroy()` or `close()` throws an `IllegalStateException`.
+
 ### Fixed
 - Java 8 is supported again.
 - `FileUtil`: `searchAndReplaceFiles` reports a damaged file with an `IOException` instead of skipping it.
@@ -20,9 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SecuredSecretValue`, `ObjectLockManager`, `BandwidthThrottling`, `CompareMaps` and `MemoryUtil`: errors with concurrent access.
 - `SemanticVersion`: an increment which exceeds the number range is rejected with an `IllegalArgumentException`.
 - `StackTrace` and `RegularExpressionUtil`: failed with very large sizes.
+
 ### Security
 - `FileUtil`: `simplifyPath` and `slashify` no longer keep `..` at the start of a network path.
 - `ValidityRange`: invalid serialized data is rejected.
+
 ### Performance
 - `Base58Util`, `StringUtil`, `Version`, `ByteArray` and `MemoryUtil`: faster or less memory with large data.
 
